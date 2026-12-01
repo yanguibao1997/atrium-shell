@@ -1,0 +1,176 @@
+// GL renderer: the glass shader for the bar plus textured quads for icons.
+// One EGL/GL context on the overlay window; the backdrop is uploaded as a
+// mipmapped RGBA texture and sampled by the glass shader at its rim.
+#pragma once
+
+#include "apps.h"
+#include "backdrop.h"
+#include "hover_wave.h"
+#include "overlay.h"
+#include "preview.h"
+#include "text.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace atrium {
+
+// Liquid preset, from atrium-desktop settings (DESIGN.md §5.1).
+struct Material {
+    float transparency = 0.95f;
+    float blur = 0.50f;
+    float refraction = 30.f;
+    float edge = 24.f;
+    float dispersion = 0.30f;
+    float highlight = 0.80f;
+    float shadow = 0.30f;
+    float tintR = 1.f, tintG = 1.f, tintB = 1.f;
+    float radius = 30.f;
+    float height = 60.f;
+    float iconSize = 30.f;
+    float iconSpacing = 5.f;
+    float magnify = 1.7f;
+    float margin = 10.f;
+};
+
+struct DockLayout {
+    float plate = 0, gap = 0, pitch = 0, inset = 0;
+    int count = 0;
+    float barW = 0;
+};
+
+// Where one icon's plate lands in window px, after the magnification wave.
+struct IconRect {
+    float x = 0, y = 0, size = 0;
+    bool Contains(float px, float py) const
+    {
+        return px >= x && px <= x + size && py >= y && py <= y + size;
+    }
+};
+
+// The layout DrawIcons uses, exposed so pointer hit testing agrees with what is
+// drawn. `winW`/`winH` are the window size in px.
+IconRect IconRectAt(const Material& m, const DockLayout& layout, const HoverWave& wave, int index,
+                    int winW, int winH);
+
+// The hover label: a small glass callout above the icon under the pointer,
+// with the app's name. Atrium shows it after a short delay (Bar::kTooltipDelayMs)
+// and draws it with its tail pointing at the icon (Bar::ShowTooltip).
+//
+// The label's ink flips with what the glass shows (Atrium's Theme::For): dark
+// text over bright glass, light text over dark glass.
+namespace label {
+constexpr float kFont = 12.5f;      // Atrium kTooltipFont
+constexpr float kPadX = 12.f;       // kTooltipPadX
+constexpr float kPadY = 6.f;        // kTooltipPadY
+constexpr float kMinH = 28.f;       // kTooltipMinH
+constexpr float kTailH = 5.f;       // kTooltipTailH
+constexpr float kTailHalfW = 12.f;  // kTooltipTailHalfW
+constexpr float kTailInset = 8.f;   // kTooltipTailInset
+constexpr float kGap = 8.f;         // margin between the icon and the tail tip
+constexpr float kDelayMs = 450.f;   // kTooltipDelayMs
+constexpr float kMaxW = 320.f;      // Atrium's maxTextW
+} // namespace label
+
+struct LabelState {
+    bool visible = false;
+    int appIndex = -1;
+    std::string text;
+    TextImage ink;          // rasterised text, cropped
+    uint32_t inkGen = 0;    // bumped whenever `ink` changes
+    float x = 0, y = 0;     // label body rect in window px
+    float w = 0, h = 0;
+    float tipX = 0;         // where the pointer meets the icon, window px
+    bool darkInk = false;   // ink tone, decided from what the glass shows
+};
+
+// Places the label body above icon `index` with its tail tip `label::kGap`
+// above the magnified icon, clamped inside the window.
+LabelState PlaceLabel(const Material& m, const DockLayout& layout, const HoverWave& wave,
+                      int index, int winW, int winH, float labelW, float labelH);
+
+// Decides the label ink from the backdrop behind it, Atrium's hysteresis rule
+// (panel_glass_host.cpp kDarkInkAbove/kLightInkBelow, GlassLuma): dark ink on
+// bright glass. `wasDark` is the current state; the threshold to flip back is
+// lower so the ink does not flicker at the boundary.
+bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, int roiPad,
+                    const LabelState& label, const Material& m, bool wasDark);
+
+class GlRenderer {
+public:
+    GlRenderer() = default;
+    ~GlRenderer();
+    GlRenderer(const GlRenderer&) = delete;
+    GlRenderer& operator=(const GlRenderer&) = delete;
+
+    bool Init(OverlayWindow& win, int winW, int winH);
+    const std::string& error() const { return error_; }
+
+    void UploadIcons(const std::vector<AppIcon>& apps);
+
+    void RenderFrame(const Material& m, const DockLayout& layout, const std::vector<AppIcon>& apps,
+                     const HoverWave& wave, float pointerX, float timeMs, LabelState& label,
+                     PreviewModel& preview);
+
+private:
+    bool LoadShaders();
+    bool CreateBackdrop();
+    void UpdateBackdrop();
+    void DrawGlass(const Material& m, const DockLayout& layout, const HoverWave& wave,
+                   float timeMs);
+    // Uploads the bar's glass parameters for one shape, as Atrium does per
+    // piece of glass (panel_glass_host.cpp PanelParams). `tail` is the Dock
+    // label pointer (Tail uniform): tip x, half width, height, overlap.
+    void ApplyGlass(const Material& m, float shapeL, float shapeT, float shapeR, float shapeB,
+                    float radius, const float tail[4]);
+    void DrawIcons(const Material& m, const DockLayout& layout, const std::vector<AppIcon>& apps,
+                   const HoverWave& wave, float pointerX);
+    void DrawLabel(const Material& m, const LabelState& label);
+    // The window preview panel and its cards, in the dock's own window.
+    void DrawPreview(const Material& m, PreviewModel& preview);
+
+    std::string error_;
+    OverlayWindow* win_ = nullptr;
+    int winW_ = 0, winH_ = 0;
+    int barW_ = 0, barH_ = 0, headroom_ = 0;
+    int barHeightPx_ = 60;
+
+    unsigned glassProg_ = 0;
+    unsigned iconProg_ = 0;
+    unsigned textProg_ = 0;
+    unsigned quadVao_ = 0;
+    unsigned backdropTex_ = 0;
+    unsigned iconVao_ = 0;
+    unsigned labelTex_ = 0;      // the hover label's ink, one per shown text
+    uint32_t labelTexGen_ = 0;   // inkGen the texture holds
+    unsigned closeGlyphTex_ = 0; // the preview close button's x glyph
+    int closeGlyphW_ = 0, closeGlyphH_ = 0;
+    std::vector<unsigned> iconTextures_;
+    unsigned long rootPixmap_ = 0;
+    bool haveBackdrop_ = false;
+    bool backdropAttached_ = false;
+    int lastSeq_ = 0;
+    BackdropFrame frame_;
+    std::vector<uint8_t> pixels_;
+    int backdropW_ = 0, backdropH_ = 0;
+
+    struct GlassUniforms
+    {
+        int Size = -1, RoiOrigin = -1, RoiSize = -1, Radius = -1, Edge = -1, Refract = -1,
+            Dispersion = -1, BlurLod = -1, TintMix = -1, Tint = -1, Highlight = -1, Shadow = -1,
+            LightDir = -1, Inset = -1, BlurMix = -1, Fade = -1, Shape = -1, Ripple = -1, Tail = -1,
+            Bg = -1;
+    } gu_;
+    struct IconUniforms
+    {
+        int Rect = -1, Size = -1, Tex = -1, Alpha = -1, Plate = -1, PlateColor = -1, Radius = -1,
+            Lift = -1, ClipRadius = -1;
+    } iu_;
+    struct TextUniforms
+    {
+        int Rect = -1, Size = -1, Tex = -1, Color = -1, Halo = -1;
+    } tu_;
+};
+
+} // namespace atrium
