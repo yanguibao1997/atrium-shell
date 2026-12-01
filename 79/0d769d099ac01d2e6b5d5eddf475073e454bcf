@@ -1,0 +1,9 @@
+.gitignore
+  ai_agent 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "790d769d099ac01d2e6b5d5eddf475073e454bcf",
+  "prompts": {}
+}
