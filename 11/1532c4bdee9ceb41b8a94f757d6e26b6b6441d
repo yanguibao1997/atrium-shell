@@ -1,0 +1,49 @@
+src/preview.cpp
+  s_9288e3df5ce4ff::t_318a9aca986c7b 62-69
+  s_9288e3df5ce4ff::t_b0826d595649eb 147-149
+  s_9288e3df5ce4ff::t_c16b708565871b 103,108-113
+src/overlay.cpp
+  s_9288e3df5ce4ff::t_2a241dde06f434 56,58
+  s_9288e3df5ce4ff::t_d47585986552f3 145-151
+  s_9288e3df5ce4ff::t_24b08cbc7957ce 30
+src/preview.h
+  s_9288e3df5ce4ff::t_56163fd626634d 60-64
+src/app_gl.cpp
+  s_9288e3df5ce4ff::t_919f30a2125b9f 303
+  s_9288e3df5ce4ff::t_724c3068235501 238-242
+  s_9288e3df5ce4ff::t_28599b8ab4811e 357-360
+  s_9288e3df5ce4ff::t_4c82a4ccadbfed 502,510-513
+src/main.cpp
+  s_9288e3df5ce4ff::t_fc5b6b03811e18 280-281
+  s_9288e3df5ce4ff::t_ff46684cf037ce 141-142
+  s_9288e3df5ce4ff::t_2623bc9d46e7ed 179-183
+  s_9288e3df5ce4ff::t_eab8424b13d3e6 328
+  s_9288e3df5ce4ff::t_b00cd474700aef 87-90,92,97,102-105,109,114-118,120-125
+  s_9288e3df5ce4ff::t_27e5b2d04c50ee 140
+  s_9288e3df5ce4ff::t_e23c94983887d0 305
+  s_9288e3df5ce4ff::t_f78c1c30853495 472-474,479,492
+src/app_gl.h
+  s_9288e3df5ce4ff::t_1e508a56589787 97
+  s_9288e3df5ce4ff::t_226bbd42269194 157-160
+.gitignore
+  ai_agent 4-9
+src/overlay.h
+  s_9288e3df5ce4ff::t_07e1511912c7cd 39-44
+  s_9288e3df5ce4ff::t_7a458309f1bba7 20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "111532c4bdee9ceb41b8a94f757d6e26b6b6441d",
+  "prompts": {},
+  "sessions": {
+    "s_9288e3df5ce4ff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "64f824ba-f453-47af-ad33-58a07a20ba6c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "yanguibao <yanguibao@jtexpress.com>"
+    }
+  }
+}
