@@ -94,7 +94,7 @@ LabelState PlaceLabel(const Material& m, const DockLayout& layout, const HoverWa
 // (panel_glass_host.cpp kDarkInkAbove/kLightInkBelow, GlassLuma): dark ink on
 // bright glass. `wasDark` is the current state; the threshold to flip back is
 // lower so the ink does not flicker at the boundary.
-bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, int roiPad,
+bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, float roiX, float roiY,
                     const LabelState& label, const Material& m, bool wasDark);
 
 class GlRenderer {
@@ -154,6 +154,10 @@ private:
     BackdropFrame frame_;
     std::vector<uint8_t> pixels_;
     int backdropW_ = 0, backdropH_ = 0;
+    // Where the dock window sits inside the captured backdrop: the helper
+    // clamps its region to the virtual screen, so the offset is not always
+    // kBackdropPad (it is, until the first real frame lands).
+    float roiX_ = float(kBackdropPad), roiY_ = float(kBackdropPad);
 
     struct GlassUniforms
     {

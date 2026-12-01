@@ -17,6 +17,7 @@ namespace atrium {
 
 struct DisplayInfo {
     int screenW = 0, screenH = 0;
+    int monX = 0, monY = 0, monW = 0, monH = 0; // the monitor the dock lives on
     int barW = 0, barH = 0;
     int winW = 0, winH = 0;   // includes shadow / magnification headroom
     int winX = 0, winY = 0;   // top-left of the window in root coordinates
@@ -35,9 +36,12 @@ public:
     OverlayWindow(const OverlayWindow&) = delete;
     OverlayWindow& operator=(const OverlayWindow&) = delete;
 
-    // Creates the connection and the window at the bottom of the primary
-    // screen. Returns false and sets `error` on failure.
-    bool Create(int barW, int barH, int margin, int headroom, std::string* error);
+    // Creates the connection and the window at the bottom of the monitor the
+    // dock belongs to. `minWinW` is what the glass capsule needs; the window
+    // itself is widened to the whole monitor so the window preview can expand
+    // toward the screen width (Atrium gives the panel the work area to grow
+    // into). Returns false and sets `error` on failure.
+    bool Create(int minWinW, int barH, int margin, int headroom, std::string* error);
 
     // Polls X events; returns false when the app should quit. Every left-button
     // press inside the window appends its position (window px) to `clicks`.

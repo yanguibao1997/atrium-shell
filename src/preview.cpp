@@ -59,6 +59,14 @@ bool PreviewModel::SetWindows(const std::vector<ClientWindow>& windows, void* di
             c.titleH = it->second.titleH;
             c.titleMaxW = it->second.titleMaxW;
             c.titleShown = it->second.titleShown;
+            // The textures now belong to the NEW card. Take them out of `old`
+            // (zero them), or the dead-texture sweep below would queue them
+            // for deletion while a live card still holds the names — the next
+            // glGenTextures would reissue a deleted name to some other
+            // texture, and the title quad would sample THAT (an opaque
+            // thumbnail or the backdrop) and paint a solid bar.
+            it->second.tex = 0;
+            it->second.titleTex = 0;
         }
         next.push_back(std::move(c));
     }
@@ -92,14 +100,17 @@ void PreviewModel::Clear()
     sinceThumbMs_ = 1e9;
 }
 
-void PreviewModel::Layout(float centreX, float capTop, int winW)
+void PreviewModel::Layout(float centreX, float capTop, int spanW)
 {
     if (cards_.empty())
         return;
 
-    // One picture height for every card, shrinking the strip to fit the window
-    // (Atrium's Layout(): while (imageH > 48 && total > maxSpan)).
-    const float maxSpan = float(winW) - 24.f;
+    // One picture height for every card, shrinking the strip to fit the span
+    // (Atrium's Layout(): while (imageH > 48 && total > maxSpan), maxSpan =
+    // monitor work width - 24). With a handful of windows the strip stays at
+    // full height and simply spreads toward the screen width; only when it
+    // runs out of span do the pictures start shrinking, 4 px at a time.
+    const float maxSpan = float(spanW) - 24.f;
     const float pad = preview::kPad, gap = preview::kGap, cardPad = preview::kCardPad;
     const float titleH = preview::kTitleH;
     auto total = [&](float imageH) {
@@ -133,8 +144,9 @@ void PreviewModel::Layout(float centreX, float capTop, int winW)
     panelW_ = x - gap + pad;
     panelH_ = pad + cardPad + titleH + imageH + cardPad + pad;
 
-    // Centre on the icon, bottom above the capsule, inside the window.
-    left_ = std::clamp(centreX - panelW_ * 0.5f, 0.f, std::max(0.f, float(winW) - panelW_));
+    // Centre on the icon, bottom above the capsule, inside the span (the dock
+    // window is as wide as the span, so this keeps the panel on screen).
+    left_ = std::clamp(centreX - panelW_ * 0.5f, 0.f, std::max(0.f, float(spanW) - panelW_));
     top_ = std::max(0.f, capTop - preview::kGapAboveDock - panelH_);
 
     // The cards were laid out from 0; shift them into place. `left_`/`top_`

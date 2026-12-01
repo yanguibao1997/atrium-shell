@@ -84,32 +84,45 @@ int main()
     const int headroom =
         int(mat.iconSize * scale * (mat.magnify - 1.f) + 40 * scale) + std::max(labelRoom, previewRoom);
     // Magnification pushes the outermost icons outwards by (mag-1)*range*0.5 on
-    // each side; the window and the glass have to be that much wider or the
-    // edge icons get clipped (Atrium's StretchForMagnify).
+    // each side; the glass has to be that much wider or the edge icons get
+    // clipped (Atrium's StretchForMagnify). This is the width the CAPSULE
+    // needs — the window itself widens to the whole monitor inside Create(),
+    // so the preview panel can expand toward the screen width.
     const float stretchMax = (mat.magnify - 1.f) * layout.pitch * 2.3f;
-    const int winW = int(layout.barW + stretchMax + layout.inset * 2);
+    const int capBandW = std::max(int(layout.barW + stretchMax + layout.inset * 2), 1);
     const int winH = barH + headroom;
 
     OverlayWindow win;
     std::string error;
-    if (!win.Create(winW, barH, int(mat.margin), headroom, &error))
+    if (!win.Create(capBandW, barH, int(mat.margin), headroom, &error))
     {
         fprintf(stderr, "overlay: %s\n", error.c_str());
         return 1;
     }
+    const int winW = win.info.winW; // the monitor's width
+    // The capsule band, centred: the only part of the wide window that is the
+    // dock. Everything beside it is empty and stays click-through.
+    const int capBandX = (winW - capBandW) / 2;
     // Only the capsule takes pointer input; the headroom above it — where the
     // magnified icons and the hover label rise — is click-through, as Atrium's
     // separate input surface is.
-    win.SetInputRect(0, winH - barH, winW, barH);
+    win.SetInputRect(capBandX, winH - barH, capBandW, barH);
 
     // Launch the capture helper for this window's region plus the backdrop
     // margin: the glass displaces its samples by up to Refract px, so it needs
     // real pixels beyond the window edge (Atrium's GlassRenderer::kPad = 64).
+    // The region is clamped to the virtual screen: a monitor at an edge (or
+    // the primary one furthest right) pushes the padded rect past it, and
+    // XGetImage fails on anything outside. The helper records the region it
+    // actually captured, and the renderer maps through that, so a clamp on
+    // any side stays correct.
     {
-        const int capX = win.info.winX - kBackdropPad;
-        const int capY = win.info.winY - kBackdropPad;
-        const int capW = win.info.winW + kBackdropPad * 2;
-        const int capH = win.info.winH + kBackdropPad * 2;
+        const int capX = std::max(0, win.info.winX - kBackdropPad);
+        const int capY = std::max(0, win.info.winY - kBackdropPad);
+        const int capR = std::min(win.info.winX + win.info.winW + kBackdropPad, win.info.screenW);
+        const int capB = std::min(win.info.winY + win.info.winH + kBackdropPad, win.info.screenH);
+        const int capW = std::max(1, capR - capX);
+        const int capH = std::max(1, capB - capY);
         char cmd[576];
         snprintf(cmd, sizeof(cmd), "%s/atrium-shell-capture %d %d %d %d 10 %lu &", kHelperDir, capX,
                  capY, capW, capH, (unsigned long)win.window);
@@ -124,7 +137,9 @@ int main()
     }
     gl.UploadIcons(apps);
 
-    printf("[dock] %d apps, bar %dx%d, window %dx%d\n", int(apps.size()), winW, barH, winW, winH);
+    printf("[dock] %d apps, bar %dx%d, capsule band %dpx, window %dx%d at (%d,%d), monitor %dx%d\n",
+           int(apps.size()), int(layout.barW), barH, capBandW, winW, winH, win.info.winX,
+           win.info.winY, win.info.monW, win.info.monH);
 
     HoverWave wave;
     auto start = std::chrono::steady_clock::now();
@@ -161,10 +176,11 @@ int main()
         unsigned int mask = 0;
         if (XQueryPointer(d, win.window, &rootRet, &childRet, &rootX, &rootY, &winX, &winY, &mask))
         {
-            // Only the capsule is the dock. The headroom above it is empty
-            // window (where magnified icons rise into): the pointer passing
-            // there must not trigger the wave.
-            const bool inside = winX >= 0 && winX < winW && winY >= winH - barH;
+            // Only the capsule band is the dock — the window now spans the
+            // whole monitor, and the pointer over the empty sides or the
+            // headroom above must not trigger the wave.
+            const bool inside =
+                winX >= capBandX && winX < capBandX + capBandW && winY >= winH - barH;
             pointerX = inside ? float(winX) : -1.f;
         }
         else
@@ -261,7 +277,8 @@ int main()
                         {
                             const IconRect r =
                                 IconRectAt(mat, layout, wave, previewApp, winW, winH);
-                            preview.Layout(r.x + r.size * 0.5f, float(winH - barH), winW);
+                            preview.Layout(r.x + r.size * 0.5f, float(winH - barH),
+                                           win.info.monW);
                         }
                         else
                         {
@@ -285,7 +302,7 @@ int main()
             if (!wins.empty() && preview.SetWindows(wins, d))
             {
                 const IconRect r = IconRectAt(mat, layout, wave, hovered, winW, winH);
-                preview.Layout(r.x + r.size * 0.5f, float(winH - barH), winW);
+                preview.Layout(r.x + r.size * 0.5f, float(winH - barH), win.info.monW);
                 preview.SetVisible(true);
                 preview.MarkVisible();
                 previewApp = hovered;
@@ -308,7 +325,7 @@ int main()
             if (!wins.empty() && preview.SetWindows(wins, d))
             {
                 const IconRect r = IconRectAt(mat, layout, wave, hovered, winW, winH);
-                preview.Layout(r.x + r.size * 0.5f, float(winH - barH), winW);
+                preview.Layout(r.x + r.size * 0.5f, float(winH - barH), win.info.monW);
                 previewApp = hovered;
                 label.visible = false;
             }
@@ -452,14 +469,14 @@ int main()
             previewHover = -1;
         }
 
-        // The input shape follows what is on screen: the capsule, and the
-        // preview panel while it is up. Anything else in the window is
-        // click-through to the windows below.
+        // The input shape follows what is on screen: the capsule band, and the
+        // preview panel while it is up. Anything else in the (monitor-wide)
+        // window is click-through to the windows below.
         {
             if (preview.Visible())
             {
                 const OverlayWindow::InputRect rects[2] = {
-                    {0, winH - barH, winW, barH},
+                    {capBandX, winH - barH, capBandW, barH},
                     {int(std::floor(preview.left())), int(std::floor(preview.top())),
                      int(std::ceil(preview.width())), int(std::ceil(preview.height()))}};
                 // Only re-shape when the region actually changed: the request
@@ -472,7 +489,7 @@ int main()
             }
             else if (inputPreviewApp != -1)
             {
-                win.SetInputRect(0, winH - barH, winW, barH);
+                win.SetInputRect(capBandX, winH - barH, capBandW, barH);
                 inputPreviewApp = -1;
             }
         }

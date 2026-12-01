@@ -235,6 +235,11 @@ void GlRenderer::UpdateBackdrop()
     const int w = frame_.width, h = frame_.height;
     if (w <= 0 || h <= 0)
         return;
+    // The helper records the region it actually captured (clamped to the
+    // virtual screen); the window sits at (frame_.x, frame_.y) .. + (w, h)
+    // inside it. Clamp guards a stale helper still serving an old region.
+    roiX_ = float(std::clamp(win_->info.winX - frame_.x, 0, w - 1));
+    roiY_ = float(std::clamp(win_->info.winY - frame_.y, 0, h - 1));
 
     glBindTexture(GL_TEXTURE_2D, backdropTex_);
     if (w != backdropW_ || h != backdropH_)
@@ -295,7 +300,7 @@ void GlRenderer::RenderFrame(const Material& m, const DockLayout& layout,
     // Decided here because this is where the latest frame lives.
     if (label.visible)
     {
-        label.darkInk = LabelInkIsDark(pixels_, backdropW_, backdropH_, kBackdropPad, label, m,
+        label.darkInk = LabelInkIsDark(pixels_, backdropW_, backdropH_, roiX_, roiY_, label, m,
                                        label.darkInk);
     }
 
@@ -349,9 +354,10 @@ void GlRenderer::ApplyGlass(const Material& m, float shapeL, float shapeT, float
     const float inset = 14.f * scale; // shadow room around the glass, DESIGN §4.1
 
     glUniform2f(gu_.Size, float(winW_), float(winH_));
-    // The capture region starts kBackdropPad px above-left of the window, so a
-    // window pixel maps into the texture at (px + pad).
-    glUniform2f(gu_.RoiOrigin, float(kBackdropPad), float(kBackdropPad));
+    // The captured region starts kBackdropPad px above-left of the window —
+    // less where the helper clamped it to the screen — so a window pixel maps
+    // into the texture at (px + roi).
+    glUniform2f(gu_.RoiOrigin, roiX_, roiY_);
     glUniform2f(gu_.RoiSize, float(backdropW_ > 0 ? backdropW_ : winW_ + kBackdropPad * 2),
                 float(backdropH_ > 0 ? backdropH_ : winH_ + kBackdropPad * 2));
     glUniform1f(gu_.Radius, radius);
@@ -493,7 +499,7 @@ LabelState PlaceLabel(const Material& m, const DockLayout& layout, const HoverWa
     return l;
 }
 
-bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, int roiPad,
+bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, float roiX, float roiY,
                     const LabelState& label, const Material& m, bool wasDark)
 {
     if (rgba.empty() || imgW <= 0 || imgH <= 0)
@@ -501,11 +507,10 @@ bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, int ro
 
     // Atrium samples cells of ~20 DIP and flips with hysteresis; a label is
     // one small region, so its mean over a few cells is the equivalent.
-    const float pad = float(roiPad);
-    const int x0 = int(label.x + pad);
-    const int y0 = int(label.y + pad);
-    const int x1 = int(label.x + label.w + pad);
-    const int y1 = int(label.y + label.h + pad);
+    const int x0 = int(label.x + roiX);
+    const int y0 = int(label.y + roiY);
+    const int x1 = int(label.x + label.w + roiX);
+    const int y1 = int(label.y + label.h + roiY);
     double sum = 0;
     long count = 0;
     for (int y = std::max(0, y0); y < std::min(imgH, y1); y += 2)
@@ -702,15 +707,6 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
                 c.titleW = ink.width;
                 c.titleH = ink.height;
-                { // DEBUG
-                    std::vector<uint8_t> back(size_t(ink.width) * size_t(ink.height) * 4);
-                    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back.data());
-                    int nz = 0, full = 0;
-                    for (size_t k = 3; k < back.size(); k += 4) { if (back[k]) nz++; if (back[k] == 255) full++; }
-                    printf("[dbg] title %zu raster %dx%d tex %dx%d nz=%d full=%d first=(%d,%d,%d,%d)\n",
-                           i, ink.width, ink.height, ink.width, ink.height, nz, full,
-                           back[0], back[1], back[2], back[3]);
-                }
             }
             else
             {

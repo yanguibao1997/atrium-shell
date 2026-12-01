@@ -27,7 +27,7 @@ struct OverlayWindow::GlState {
 
 OverlayWindow::~OverlayWindow() { Destroy(); }
 
-bool OverlayWindow::Create(int barW, int barH, int margin, int headroom, std::string* error)
+bool OverlayWindow::Create(int minWinW, int barH, int margin, int headroom, std::string* error)
 {
     Display* d = XOpenDisplay(nullptr);
     if (!d)
@@ -53,9 +53,9 @@ bool OverlayWindow::Create(int barW, int barH, int margin, int headroom, std::st
         return false;
     }
 
-    info.barW = barW;
+    info.barW = minWinW;
     info.barH = barH;
-    info.winW = barW;
+    info.winW = minWinW;
     info.winH = barH + headroom;
 
     // Choose a 32-bit ARGB visual so the compositor blends premultiplied alpha.
@@ -142,6 +142,13 @@ bool OverlayWindow::Create(int barW, int barH, int margin, int headroom, std::st
             XRRFreeMonitors(monitors);
         }
     }
+    info.monX = vx;
+    info.monY = vy;
+    info.monW = vw;
+    info.monH = vh;
+    // The window spans the monitor so the preview panel has the whole work
+    // area to grow across (Atrium's Place()); never narrower than the capsule.
+    info.winW = std::max(info.winW, vw);
     int x = vx + (vw - info.winW) / 2;
     int y = vy + vh - info.winH - margin;
     x = std::max(vx, std::min(x, vx + vw - info.winW));

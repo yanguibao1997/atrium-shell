@@ -57,9 +57,11 @@ public:
 
     // Places the panel's body in the dock window: centred on `centreX`, its
     // bottom `preview::kGapAboveDock` above the capsule top, clamped to
-    // [0, winW]. Shrinks the pictures when the panel would be too wide
-    // (Atrium's Layout()).
-    void Layout(float centreX, float capTop, int winW);
+    // [0, spanW]. `spanW` is the width the panel may grow across — the
+    // monitor's work area, not the dock window's (Atrium's Place(): the panel
+    // expands toward the screen width first and only then starts shrinking
+    // the pictures, 4 px at a time, Atrium's Layout()).
+    void Layout(float centreX, float capTop, int spanW);
 
     // Captures every card's thumbnail if `dtMs` since the last refresh is due.
     void RefreshThumbs(void* display, double dtMs);
