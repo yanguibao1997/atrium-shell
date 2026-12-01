@@ -1,9 +1,4 @@
 build/
 compile_commands.json
 .cache/
-/.idea/.gitignore
-/.idea/atrium-shell.iml
-/.idea/compiler.xml
-/.idea/misc.xml
-/.idea/modules.xml
-/.idea/vcs.xml
+/.idea/*
