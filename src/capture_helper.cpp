@@ -224,20 +224,39 @@ private:
     void Blend(XImage* img, int ox, int oy)
     {
         const int rw = img->width, rh = img->height;
+        // The usual X server hands out 32-bit BGRX little-endian; read the
+        // scanlines directly then — XGetPixel per pixel costs several times
+        // the whole compositing budget on a monitor-sized region.
+        const bool fast = img->bits_per_pixel == 32 && img->byte_order == LSBFirst;
         for (int y = 0; y < rh; ++y)
         {
             const size_t gi = size_t(oy - y_ + y) * size_t(w_) + size_t(ox - x_);
             uint8_t* drow = &pixels_[gi * 4];
             uint8_t* crow = &covered_[gi];
+            const uint8_t* src = fast ? (const uint8_t*)img->data + size_t(y) * img->bytes_per_line
+                                      : nullptr;
             for (int x = 0; x < rw; ++x)
             {
                 if (crow[x])
                     continue;
-                const unsigned long p = XGetPixel(img, x, y);
-                const int alpha = img->depth == 32 ? int((p >> 24) & 0xff) : 255;
+                int r, g, b, alpha;
+                if (fast)
+                {
+                    b = src[size_t(x) * 4 + 0];
+                    g = src[size_t(x) * 4 + 1];
+                    r = src[size_t(x) * 4 + 2];
+                    alpha = img->depth == 32 ? src[size_t(x) * 4 + 3] : 255;
+                }
+                else
+                {
+                    const unsigned long p = XGetPixel(img, x, y);
+                    r = int((p >> 16) & 0xff);
+                    g = int((p >> 8) & 0xff);
+                    b = int(p & 0xff);
+                    alpha = img->depth == 32 ? int((p >> 24) & 0xff) : 255;
+                }
                 if (alpha == 0)
                     continue;
-                const int r = int((p >> 16) & 0xff), g = int((p >> 8) & 0xff), b = int(p & 0xff);
                 uint8_t* d = drow + size_t(x) * 4;
                 if (alpha == 255)
                 {
@@ -279,6 +298,10 @@ int main(int argc, char** argv)
     int h = argc > 4 ? atoi(argv[4]) : 121;
     const int fps = argc > 5 ? atoi(argv[5]) : 8;
     const Window skip = argc > 6 ? Window(strtoul(argv[6], nullptr, 0)) : 0;
+    // The Launchpad runs its own helper (a second window needs its own
+    // backdrop), so the segment and the lock are nameable.
+    const char* shmName = argc > 7 ? argv[7] : kShmName;
+    const char* lockName = argc > 8 ? argv[8] : "/atrium-shell-capture.lock";
 
     Display* d = XOpenDisplay(nullptr);
     if (!d)
@@ -295,15 +318,33 @@ int main(int argc, char** argv)
     // One helper at a time: a stale helper from a previous dock run would keep
     // writing its old frame over ours, and the dock would show a frozen
     // backdrop. The lock is released by the kernel when this process exits.
-    const int lockFd = shm_open("/atrium-shell-capture.lock", O_CREAT | O_RDWR, 0600);
-    if (lockFd >= 0 && flock(lockFd, LOCK_EX | LOCK_NB) != 0)
+    // The acquirer may be a dying one (the caller kills the old helper just
+    // before starting us — SIGTERM is delivered, but death takes a moment), so
+    // take the lock with a short wait instead of exiting at once.
+    int lockFd = -1;
+    bool locked = false;
+    for (int attempt = 0; attempt < 60 && !locked; ++attempt) // ≤ 3 s
+    {
+        lockFd = shm_open(lockName, O_CREAT | O_RDWR, 0600);
+        if (lockFd >= 0 && flock(lockFd, LOCK_EX | LOCK_NB) == 0)
+            locked = true;
+        else
+            SleepMs(50);
+    }
+    if (!locked)
     {
         fprintf(stderr, "capture: another helper holds the lock; exiting\n");
         return 0;
     }
 
-    shm_unlink(kShmName); // a stale segment from a previous run
-    const int fd = shm_open(kShmName, O_CREAT | O_RDWR, 0600);
+    // Die with the window we serve: when the dock (or the sheet) closes, its
+    // window is destroyed — a helper that outlives it would hold the lock and
+    // pin the segment to a dead geometry, locking out the next run.
+    if (skip)
+        XSelectInput(d, skip, StructureNotifyMask);
+
+    shm_unlink(shmName); // a stale segment from a previous run
+    const int fd = shm_open(shmName, O_CREAT | O_RDWR, 0600);
     if (fd < 0)
     {
         perror("shm_open");
@@ -327,7 +368,7 @@ int main(int argc, char** argv)
     hdr->x = x;
     hdr->y = y;
 
-    printf("capture: %dx%d at (%d,%d), skip %#lx -> %s @ %d fps\n", w, h, x, y, skip, kShmName, fps);
+    printf("capture: %dx%d at (%d,%d), skip %#lx -> %s @ %d fps\n", w, h, x, y, skip, shmName, fps);
     fflush(stdout);
 
     StackCompositor compositor(d, x, y, w, h, skip);
@@ -345,7 +386,26 @@ int main(int argc, char** argv)
         __sync_synchronize();
         hdr->seq = hdr->seq + 1; // even: a complete frame
 
-        SleepMs(intervalMs);
+        // The frame interval, in slices: between them, watch for the served
+        // window's destruction (StructureNotify was selected on it) — exit at
+        // once instead of outliving the window that feeds us.
+        for (int waited = 0; waited < intervalMs; waited += 20)
+        {
+            bool destroyed = false;
+            while (XPending(d))
+            {
+                XEvent e;
+                XNextEvent(d, &e);
+                if (e.type == DestroyNotify)
+                    destroyed = true;
+            }
+            if (destroyed)
+            {
+                printf("capture: window %#lx gone; exiting\n", (unsigned long)skip);
+                return 0;
+            }
+            SleepMs(std::min(20, intervalMs - waited));
+        }
     }
     (void)root;
     return 0;

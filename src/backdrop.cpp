@@ -33,9 +33,9 @@ void BackdropFrame::Copy(std::vector<uint8_t>* out) const
     memcpy(out->data(), rgba, out->size());
 }
 
-bool AttachBackdrop(BackdropFrame* frame)
+bool AttachBackdrop(BackdropFrame* frame, const char* name)
 {
-    const int fd = shm_open(kShmName, O_RDONLY, 0);
+    const int fd = shm_open(name, O_RDONLY, 0);
     if (fd < 0)
         return false;
 

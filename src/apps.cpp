@@ -16,10 +16,17 @@ namespace atrium {
 
 namespace {
 
+struct ActionGroup {
+    std::string key, name, exec;
+};
+
 struct DesktopFile {
     std::string name, exec, icon, type, startupClass;
     bool hidden = false, noDisplay = false;
     bool terminal = false;
+    // [Desktop Action] groups, and the Actions= key naming them in order.
+    std::vector<ActionGroup> actionGroups;
+    std::vector<std::string> actionOrder;
 };
 
 bool ReadFile(const std::string& path, std::string* out)
@@ -33,13 +40,15 @@ bool ReadFile(const std::string& path, std::string* out)
     return true;
 }
 
-// Parses the [Desktop Entry] group only.
+// Parses the [Desktop Entry] group plus the [Desktop Action] groups (the
+// right-click "tasks" the freedesktop spec defines — the equivalent of what
+// Atrium shows from the Windows jump list).
 DesktopFile ParseDesktop(const std::string& text)
 {
     DesktopFile d;
     std::istringstream in(text);
     std::string line;
-    bool inEntry = false;
+    int inEntry = -1; // 0 = main group, else index into actionGroups+1; -1 = none
     while (std::getline(in, line))
     {
         if (!line.empty() && line.back() == '\r')
@@ -48,32 +57,68 @@ DesktopFile ParseDesktop(const std::string& text)
             continue;
         if (line[0] == '[')
         {
-            inEntry = (line == "[Desktop Entry]");
+            const auto close = line.find(']');
+            const std::string group =
+                close == std::string::npos ? std::string() : line.substr(1, close - 1);
+            if (group == "Desktop Entry")
+                inEntry = 0;
+            else if (group.rfind("Desktop Action ", 0) == 0)
+            {
+                inEntry = int(d.actionGroups.size()) + 1;
+                d.actionGroups.push_back({group.substr(15), {}});
+            }
+            else
+                inEntry = -1;
             continue;
         }
-        if (!inEntry)
+        if (inEntry < 0)
             continue;
         const auto eq = line.find('=');
         if (eq == std::string::npos)
             continue;
         const std::string key = line.substr(0, eq);
         const std::string val = line.substr(eq + 1);
-        if (key == "Name" && d.name.empty())
-            d.name = val;
-        else if (key == "Exec")
-            d.exec = val;
-        else if (key == "Icon")
-            d.icon = val;
-        else if (key == "Type")
-            d.type = val;
-        else if (key == "Hidden")
-            d.hidden = (val == "true");
-        else if (key == "NoDisplay")
-            d.noDisplay = (val == "true");
-        else if (key == "Terminal")
-            d.terminal = (val == "true");
-        else if (key == "StartupWMClass")
-            d.startupClass = val;
+        if (inEntry == 0)
+        {
+            if (key == "Name" && d.name.empty())
+                d.name = val;
+            else if (key == "Exec")
+                d.exec = val;
+            else if (key == "Icon")
+                d.icon = val;
+            else if (key == "Type")
+                d.type = val;
+            else if (key == "Hidden")
+                d.hidden = (val == "true");
+            else if (key == "NoDisplay")
+                d.noDisplay = (val == "true");
+            else if (key == "Terminal")
+                d.terminal = (val == "true");
+            else if (key == "StartupWMClass")
+                d.startupClass = val;
+            else if (key == "Actions")
+            {
+                d.actionOrder.clear();
+                size_t begin = 0;
+                while (begin <= val.size())
+                {
+                    size_t semi = val.find(';', begin);
+                    if (semi == std::string::npos)
+                        semi = val.size();
+                    if (semi > begin)
+                        d.actionOrder.push_back(val.substr(begin, semi - begin));
+                    begin = semi + 1;
+                }
+            }
+        }
+        else
+        {
+            auto& g = d.actionGroups[size_t(inEntry - 1)];
+            if (key == "Name" && g.name.empty())
+                g.name = val;
+            else if (key == "Exec" && g.exec.empty())
+                g.exec = val;
+        }
     }
     return d;
 }
@@ -280,6 +325,12 @@ std::vector<AppIcon> LoadDesktopApps(int iconPx)
             app.width = app.height = iconPx;
             if (!app.iconPath.empty())
                 LoadIconSquare(app.iconPath, iconPx, &app.rgba);
+            // The entry's actions, in its own Actions= order; an action that
+            // is listed but not defined (or lacks a name or Exec) is skipped.
+            for (const std::string& want : d.actionOrder)
+                for (const ActionGroup& g : d.actionGroups)
+                    if (g.key == want && !g.name.empty() && !g.exec.empty())
+                        app.actions.push_back({g.name, g.exec});
             apps.push_back(std::move(app));
         }
     }

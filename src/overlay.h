@@ -23,9 +23,13 @@ struct DisplayInfo {
     int winX = 0, winY = 0;   // top-left of the window in root coordinates
 };
 
-// A left-button press, in window pixels.
+// A pointer button event, in window pixels: a press or release of the left
+// (1) or right (3) button, or a wheel step (4 = up, 5 = down, press only —
+// the X server sends wheel steps as presses of buttons 4/5).
 struct Click {
     int x = 0, y = 0;
+    int button = 1;
+    bool press = true;
 };
 
 // Owns the X connection, the overlay window and the GL context.
@@ -62,6 +66,11 @@ public:
     struct InputRect { int x, y, w, h; };
     void SetInputRects(const InputRect* rects, int count);
 
+    // Re-reads the monitor layout (a screen was plugged, unplugged or
+    // re-arranged). False when nothing moved; otherwise the window has been
+    // moved/resized onto the chosen monitor and `info` updated.
+    bool Reprobe();
+
     DisplayInfo info;
     void* display = nullptr;   // Display*
     unsigned long window = 0;  // Window
@@ -69,6 +78,7 @@ public:
 private:
     bool CreateWindowOnArgbVisual(std::string* error);
     void Destroy();
+    int margin_ = 0; // the dock's gap above the monitor's bottom edge
     bool glReady_ = false;
     struct GlState;
     GlState* gl_ = nullptr;
@@ -80,5 +90,67 @@ private:
 // caller; pass 0 the first time.
 unsigned char* CaptureRootRegion(void* display, unsigned long root, int x, int y, int w, int h,
                                  unsigned long* selfWindow, int* outStride);
+
+// The Launchpad's window: a second override-redirect ARGB window covering one
+// monitor, its own GL context on the same EGL display, hidden until opened.
+// While visible it owns the keyboard (a grab, as a menu does) — that is where
+// the search field types.
+class SheetWindow {
+public:
+    SheetWindow() = default;
+    ~SheetWindow();
+    SheetWindow(const SheetWindow&) = delete;
+    SheetWindow& operator=(const SheetWindow&) = delete;
+
+    // Full-monitor window over the rectangle the dock chose. Not mapped yet.
+    bool Create(int monX, int monY, int monW, int monH, std::string* error);
+
+    void Show(bool grabKeyboard = true); // maps above everything; the grab is the search field's
+    void Hide();
+    bool Visible() const { return visible_; }
+
+    struct InputRect { int x, y, w, h; };
+    // Limits pointer input to these rects (window px) with an input shape —
+    // the stage strip's cards only; the rest of the strip is click-through.
+    void SetInputRects(const InputRect* rects, int count);
+    // Follows a monitor change: moves/resizes the sheet (the Launchpad's
+    // full-monitor surface, or the stage's strip).
+    void MoveResize(int x, int y, int w, int h);
+
+    void MakeCurrent();
+    void SwapBuffers();
+
+    // One button or key event, in window pixels. Buttons: 1 left, 3 right,
+    // 4/5 wheel (press only), with `press` false on releases. Keys arrive
+    // while the grab is held: `key` is the UTF-8 character typed (empty for
+    // a key that is not text), and the flags mark the editing keys.
+    struct Event
+    {
+        int x = 0, y = 0;
+        int button = 0;
+        bool press = true;
+        bool escape = false, backspace = false, enter = false;
+        std::string key;
+    };
+    bool Pump(std::vector<Event>* events);
+
+    void* display = nullptr;  // Display*
+    unsigned long window = 0; // Window
+    int width() const { return w_; }
+    int height() const { return h_; }
+    int MonX() const { return monX_; } // where the window sits in root coords
+    int MonY() const { return monY_; }
+
+private:
+    bool CreateContext(std::string* error);
+    void Destroy();
+    struct SheetGl;
+    SheetGl* gl_ = nullptr;
+    int w_ = 0, h_ = 0;
+    int monX_ = 0, monY_ = 0;
+    bool visible_ = false;
+    bool keyboardGrabbed_ = false;
+    bool quit_ = false;
+};
 
 } // namespace atrium

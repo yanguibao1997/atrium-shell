@@ -9,6 +9,14 @@
 
 namespace atrium {
 
+// A [Desktop Action] of a .desktop entry ("New Window", "New Private
+// Window", …) — the freedesktop equivalent of the Windows jump-list tasks
+// Atrium lists in its app menu (jump_list.cpp).
+struct AppAction {
+    std::string name; // localized display name
+    std::string exec; // the action's Exec line
+};
+
 struct AppIcon {
     std::string name;
     std::string exec;
@@ -18,6 +26,7 @@ struct AppIcon {
     std::string iconPath;
     int width = 0, height = 0;
     std::vector<uint8_t> rgba; // premultiplied, w*h*4
+    std::vector<AppAction> actions; // in the entry's Actions= order
 };
 
 // Scans the application directories and returns entries (deduplicated by

@@ -19,6 +19,61 @@
 
 namespace atrium {
 
+namespace {
+
+// Prefers the primary monitor, then the monitor under the pointer, then the
+// virtual screen as a whole — shared by Create and Reprobe (a screen change
+// re-runs the same choice). False when RandR reports no monitors.
+bool ChooseMonitor(Display* d, Window root, int screenW, int screenH, int* vx, int* vy, int* vw,
+                   int* vh)
+{
+    *vx = 0;
+    *vy = 0;
+    *vw = screenW;
+    *vh = screenH;
+    int n = 0;
+    if (XRRMonitorInfo* monitors = XRRGetMonitors(d, root, True, &n); monitors && n > 0)
+    {
+        Window rootRet = 0, childRet = 0;
+        int px = -1, py = -1, winXr = 0, winYr = 0;
+        unsigned int maskRet = 0;
+        const bool havePointer =
+            XQueryPointer(d, root, &rootRet, &childRet, &px, &py, &winXr, &winYr, &maskRet);
+        const XRRMonitorInfo* chosen = nullptr;
+        for (int i = 0; i < n; ++i)
+        {
+            if (monitors[i].primary)
+            {
+                chosen = &monitors[i];
+                break;
+            }
+        }
+        if (!chosen && havePointer)
+        {
+            for (int i = 0; i < n; ++i)
+            {
+                if (px >= monitors[i].x && px < monitors[i].x + monitors[i].width &&
+                    py >= monitors[i].y && py < monitors[i].y + monitors[i].height)
+                {
+                    chosen = &monitors[i];
+                    break;
+                }
+            }
+        }
+        if (!chosen)
+            chosen = &monitors[0];
+        *vx = chosen->x;
+        *vy = chosen->y;
+        *vw = chosen->width;
+        *vh = chosen->height;
+        XRRFreeMonitors(monitors);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 struct OverlayWindow::GlState {
     EGLDisplay dpy = EGL_NO_DISPLAY;
     EGLSurface surf = EGL_NO_SURFACE;
@@ -56,6 +111,7 @@ bool OverlayWindow::Create(int minWinW, int barH, int margin, int headroom, std:
     info.barW = minWinW;
     info.barH = barH;
     info.winW = minWinW;
+    margin_ = margin;
     info.winH = barH + headroom;
 
     // Choose a 32-bit ARGB visual so the compositor blends premultiplied alpha.
@@ -99,49 +155,9 @@ bool OverlayWindow::Create(int minWinW, int barH, int margin, int headroom, std:
 
     // Position: bottom of one monitor, centred in it. The virtual screen spans
     // every monitor; centring in that can park the dock off a monitor's edge,
-    // where the X server renders nothing (read back as black). Prefer the
-    // primary monitor, then the monitor under the pointer, then the virtual
-    // screen as a whole.
+    // where the X server renders nothing (read back as black).
     int vx = 0, vy = 0, vw = info.screenW, vh = info.screenH;
-    {
-        int n = 0;
-        if (XRRMonitorInfo* monitors = XRRGetMonitors(d, root, True, &n); monitors && n > 0)
-        {
-            Window rootRet = 0, childRet = 0;
-            int px = -1, py = -1, winXr = 0, winYr = 0;
-            unsigned int maskRet = 0;
-            const bool havePointer =
-                XQueryPointer(d, root, &rootRet, &childRet, &px, &py, &winXr, &winYr, &maskRet);
-            const XRRMonitorInfo* chosen = nullptr;
-            for (int i = 0; i < n; ++i)
-            {
-                if (monitors[i].primary)
-                {
-                    chosen = &monitors[i];
-                    break;
-                }
-            }
-            if (!chosen && havePointer)
-            {
-                for (int i = 0; i < n; ++i)
-                {
-                    if (px >= monitors[i].x && px < monitors[i].x + monitors[i].width &&
-                        py >= monitors[i].y && py < monitors[i].y + monitors[i].height)
-                    {
-                        chosen = &monitors[i];
-                        break;
-                    }
-                }
-            }
-            if (!chosen)
-                chosen = &monitors[0];
-            vx = chosen->x;
-            vy = chosen->y;
-            vw = chosen->width;
-            vh = chosen->height;
-            XRRFreeMonitors(monitors);
-        }
-    }
+    ChooseMonitor(d, root, info.screenW, info.screenH, &vx, &vy, &vw, &vh);
     info.monX = vx;
     info.monY = vy;
     info.monW = vw;
@@ -292,9 +308,20 @@ bool OverlayWindow::Pump(std::vector<Click>* clicks)
         XNextEvent(d, &e);
         if (e.type == ClientMessage)
             quit_ = true;
-        else if (e.type == ButtonPress && clicks && e.xbutton.button == Button1)
+        else if (e.type == ButtonPress && clicks &&
+                 (e.xbutton.button == Button1 || e.xbutton.button == Button3 ||
+                  e.xbutton.button == Button4 || e.xbutton.button == Button5))
         {
-            clicks->push_back(Click{e.xbutton.x, e.xbutton.y});
+            clicks->push_back(
+                Click{e.xbutton.x, e.xbutton.y, int(e.xbutton.button), true});
+        }
+        else if (e.type == ButtonRelease && clicks &&
+                 (e.xbutton.button == Button1 || e.xbutton.button == Button3))
+        {
+            // Releases matter to the menu (Atrium picks on release); the dock's
+            // own activate-on-click runs on presses only.
+            clicks->push_back(
+                Click{e.xbutton.x, e.xbutton.y, int(e.xbutton.button), false});
         }
     }
     return !quit_;
@@ -339,6 +366,40 @@ void OverlayWindow::SetInputRects(const InputRect* rects, int count)
     XFlush(d);
 }
 
+// Re-reads the monitor layout — a screen was plugged, unplugged or
+// re-arranged. False when the chosen monitor is unchanged; otherwise the
+// window has been moved/resized onto the new choice and `info` updated.
+bool OverlayWindow::Reprobe()
+{
+    if (!display || !window)
+        return false;
+    Display* d = (Display*)display;
+    Window root = RootWindow(d, DefaultScreen(d));
+    int vx = 0, vy = 0, vw = 0, vh = 0;
+    if (!ChooseMonitor(d, root, info.screenW, info.screenH, &vx, &vy, &vw, &vh))
+        return false;
+    if (vx == info.monX && vy == info.monY && vw == info.monW && vh == info.monH)
+        return false;
+    info.monX = vx;
+    info.monY = vy;
+    info.monW = vw;
+    info.monH = vh;
+    // The window spans the monitor (never narrower than the capsule), the
+    // same geometry rule Create used.
+    info.winW = std::max(info.barW, vw);
+    int x = vx + (vw - info.winW) / 2;
+    int y = vy + vh - info.winH - margin_;
+    x = std::max(vx, std::min(x, vx + vw - info.winW));
+    y = std::max(vy, std::min(y, vy + vh - info.winH));
+    info.winX = x;
+    info.winY = y;
+    XMoveResizeWindow(d, (Window)window, x, y, info.winW, info.winH);
+    XFlush(d);
+    printf("[overlay] re-anchored: window %dx%d at (%d,%d), monitor %dx%d at (%d,%d)\n",
+           info.winW, info.winH, x, y, vw, vh, vx, vy);
+    return true;
+}
+
 void OverlayWindow::Destroy()
 {
     if (gl_)
@@ -351,6 +412,304 @@ void OverlayWindow::Destroy()
             if (gl_->ctx != EGL_NO_CONTEXT)
                 eglDestroyContext(gl_->dpy, gl_->ctx);
             eglTerminate(gl_->dpy);
+        }
+        delete gl_;
+        gl_ = nullptr;
+    }
+    if (display)
+    {
+        Display* d = (Display*)display;
+        if (window)
+            XDestroyWindow(d, window);
+        XCloseDisplay(d);
+        display = nullptr;
+        window = 0;
+    }
+}
+
+// --- SheetWindow (the Launchpad) -------------------------------------------
+
+struct SheetWindow::SheetGl {
+    EGLDisplay dpy = EGL_NO_DISPLAY;
+    EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext ctx = EGL_NO_CONTEXT;
+};
+
+SheetWindow::~SheetWindow() { Destroy(); }
+
+bool SheetWindow::Create(int monX, int monY, int monW, int monH, std::string* error)
+{
+    Display* d = XOpenDisplay(nullptr);
+    if (!d)
+    {
+        *error = "cannot open the X display";
+        return false;
+    }
+    display = d;
+    int screen = DefaultScreen(d);
+    Window root = RootWindow(d, screen);
+    w_ = monW;
+    h_ = monH;
+    monX_ = monX;
+    monY_ = monY;
+
+    int evBase = 0, errBase = 0;
+    if (!XRenderQueryExtension(d, &evBase, &errBase))
+    {
+        *error = "the X Render extension is required";
+        return false;
+    }
+
+    // The same 32-bit ARGB visual the dock window uses.
+    XVisualInfo vinfoTemplate{};
+    vinfoTemplate.screen = screen;
+    int count = 0;
+    XVisualInfo* visuals = XGetVisualInfo(d, VisualScreenMask, &vinfoTemplate, &count);
+    if (!visuals)
+    {
+        *error = "no visuals";
+        return false;
+    }
+    Visual* visual = nullptr;
+    int depth = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        XRenderPictFormat* fmt = XRenderFindVisualFormat(d, visuals[i].visual);
+        if (fmt && fmt->type == PictTypeDirect && fmt->direct.alphaMask && visuals[i].depth == 32)
+        {
+            visual = visuals[i].visual;
+            depth = visuals[i].depth;
+            break;
+        }
+    }
+    XFree(visuals);
+    if (!visual)
+    {
+        *error = "no 32-bit ARGB visual";
+        return false;
+    }
+
+    XSetWindowAttributes attrs{};
+    attrs.background_pixel = 0;
+    attrs.border_pixel = 0;
+    attrs.colormap = XCreateColormap(d, root, visual, AllocNone);
+    attrs.override_redirect = True;
+    attrs.event_mask = ButtonPressMask | ButtonReleaseMask | KeyPressMask | PointerMotionMask;
+    const unsigned long mask =
+        CWBackPixel | CWBorderPixel | CWColormap | CWOverrideRedirect | CWEventMask;
+    window = XCreateWindow(d, root, monX, monY, monW, monH, 0, depth, InputOutput, visual, mask,
+                           &attrs);
+    if (!window)
+    {
+        *error = "XCreateWindow failed";
+        return false;
+    }
+
+    XStoreName(d, window, "Atrium Launchpad");
+    Atom above = XInternAtom(d, "_NET_WM_STATE_ABOVE", False);
+    Atom state = XInternAtom(d, "_NET_WM_STATE", False);
+    XChangeProperty(d, window, state, XA_ATOM, 32, PropModeReplace, (unsigned char*)&above, 1);
+
+    // Hidden until the dock opens it.
+    return CreateContext(error);
+}
+
+bool SheetWindow::CreateContext(std::string* error)
+{
+    auto* gl = new SheetGl();
+    gl_ = gl;
+    auto getPlatformDisplay =
+        (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
+    EGLDisplay edpy;
+    if (getPlatformDisplay)
+        edpy = getPlatformDisplay(EGL_PLATFORM_X11_KHR, display, nullptr);
+    else
+        edpy = eglGetDisplay((EGLNativeDisplayType)display);
+    EGLint major = 0, minor = 0;
+    if (edpy == EGL_NO_DISPLAY || !eglInitialize(edpy, &major, &minor))
+    {
+        *error = "eglInitialize failed";
+        return false;
+    }
+    gl->dpy = edpy;
+    if (!eglBindAPI(EGL_OPENGL_API))
+    {
+        *error = "eglBindAPI(OpenGL) failed";
+        return false;
+    }
+
+    const EGLint cfgAttrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+                               EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                               EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0,
+                               EGL_STENCIL_SIZE, 0, EGL_NONE};
+    EGLConfig cfg = nullptr;
+    EGLint n = 0;
+    if (!eglChooseConfig(edpy, cfgAttrs, &cfg, 1, &n) || n == 0)
+    {
+        *error = "no EGL config with RGBA8 + window";
+        return false;
+    }
+
+    EGLint ctxAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2,
+                         EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT_KHR,
+                         EGL_NONE};
+    gl->ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, ctxAttrs);
+    if (gl->ctx == EGL_NO_CONTEXT)
+        gl->ctx = eglCreateContext(edpy, cfg, EGL_NO_CONTEXT, nullptr);
+    if (gl->ctx == EGL_NO_CONTEXT)
+    {
+        *error = "eglCreateContext failed";
+        return false;
+    }
+
+    // The surface exists before the window is mapped; Mesa renders to it and
+    // the first swap after Show() lands on screen.
+    gl->surf = eglCreateWindowSurface(edpy, cfg, (EGLNativeWindowType)window, nullptr);
+    if (gl->surf == EGL_NO_SURFACE)
+    {
+        *error = "eglCreateWindowSurface failed";
+        return false;
+    }
+    return true;
+}
+
+void SheetWindow::Show(bool grabKeyboard)
+{
+    if (!display || !window || visible_)
+        return;
+    Display* d = (Display*)display;
+    XMapRaised(d, window);
+    XFlush(d);
+    // The grab gives the search field the keyboard while the sheet is up, the
+    // way a menu owns it; released at Hide(). The stage strip skips it — it
+    // stays up while other apps are used.
+    keyboardGrabbed_ = grabKeyboard &&
+        XGrabKeyboard(d, window, True, GrabModeAsync, GrabModeAsync, CurrentTime) == GrabSuccess;
+    visible_ = true;
+}
+
+void SheetWindow::SetInputRects(const InputRect* rects, int count)
+{
+    if (!display || !window)
+        return;
+    Display* d = (Display*)display;
+    int evBase = 0, errBase = 0;
+    if (!XShapeQueryExtension(d, &evBase, &errBase))
+        return;
+    if (count <= 0)
+    {
+        // Nothing takes input (an empty strip, a closing strip).
+        XRectangle empty{};
+        XShapeCombineRectangles(d, window, ShapeInput, 0, 0, &empty, 1, ShapeSet, 0);
+        return;
+    }
+    std::vector<XRectangle> xs(count);
+    for (int i = 0; i < count; ++i)
+        xs[(size_t)i] = {short(rects[i].x), short(rects[i].y),
+                         static_cast<unsigned short>(std::max(rects[i].w, 0)),
+                         static_cast<unsigned short>(std::max(rects[i].h, 0))};
+    XShapeCombineRectangles(d, window, ShapeInput, 0, 0, xs.data(), count, ShapeSet, 0);
+}
+
+void SheetWindow::Hide()
+{
+    if (!display || !window)
+        return;
+    Display* d = (Display*)display;
+    if (keyboardGrabbed_)
+    {
+        XUngrabKeyboard(d, CurrentTime);
+        keyboardGrabbed_ = false;
+    }
+    XUnmapWindow(d, window);
+    XFlush(d);
+    visible_ = false;
+}
+
+// Follows a monitor change: the EGL surface adapts to the resized native
+// window (Mesa re-allocates on the next swap), the shaders take the new size
+// via GlRenderer::SetSize.
+void SheetWindow::MoveResize(int x, int y, int w, int h)
+{
+    if (!display || !window)
+        return;
+    Display* d = (Display*)display;
+    XMoveResizeWindow(d, window, x, y, w, h);
+    w_ = w;
+    h_ = h;
+    monX_ = x;
+    monY_ = y;
+    XFlush(d);
+}
+
+void SheetWindow::MakeCurrent()
+{
+    if (gl_ && gl_->dpy != EGL_NO_DISPLAY)
+        eglMakeCurrent(gl_->dpy, gl_->surf, gl_->surf, gl_->ctx);
+}
+
+void SheetWindow::SwapBuffers()
+{
+    if (gl_ && gl_->dpy != EGL_NO_DISPLAY)
+        eglSwapBuffers(gl_->dpy, gl_->surf);
+}
+
+bool SheetWindow::Pump(std::vector<Event>* events)
+{
+    Display* d = (Display*)display;
+    while (XPending(d) > 0)
+    {
+        XEvent e;
+        XNextEvent(d, &e);
+        if (e.type == ClientMessage)
+            quit_ = true;
+        else if (e.type == ButtonPress && events &&
+                 (e.xbutton.button == Button1 || e.xbutton.button == Button3 ||
+                  e.xbutton.button == Button4 || e.xbutton.button == Button5))
+        {
+            events->push_back(Event{e.xbutton.x, e.xbutton.y, int(e.xbutton.button), true, false,
+                                    false, false, {}});
+        }
+        else if (e.type == ButtonRelease && events &&
+                 (e.xbutton.button == Button1 || e.xbutton.button == Button3))
+        {
+            events->push_back(Event{e.xbutton.x, e.xbutton.y, int(e.xbutton.button), false, false,
+                                    false, false, {}});
+        }
+        else if (e.type == KeyPress && events)
+        {
+            Event ev;
+            ev.button = 0;
+            char buf[32] = {};
+            KeySym sym = 0;
+            const int n = XLookupString(&e.xkey, buf, sizeof(buf) - 1, &sym, nullptr);
+            if (sym == XK_Escape)
+                ev.escape = true;
+            else if (sym == XK_BackSpace)
+                ev.backspace = true;
+            else if (sym == XK_Return || sym == XK_KP_Enter)
+                ev.enter = true;
+            else if (n > 0)
+                ev.key.assign(buf, size_t(n));
+            events->push_back(ev);
+        }
+    }
+    return !quit_;
+}
+
+void SheetWindow::Destroy()
+{
+    if (gl_)
+    {
+        if (gl_->dpy != EGL_NO_DISPLAY)
+        {
+            if (gl_->surf != EGL_NO_SURFACE)
+                eglDestroySurface(gl_->dpy, gl_->surf);
+            if (gl_->ctx != EGL_NO_CONTEXT)
+                eglDestroyContext(gl_->dpy, gl_->ctx);
+            eglMakeCurrent(gl_->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            // EGLDisplay is cached per native display; terminating here would
+            // tear down the dock's context too.
         }
         delete gl_;
         gl_ = nullptr;

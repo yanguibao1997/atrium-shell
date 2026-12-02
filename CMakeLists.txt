@@ -34,6 +34,13 @@ add_executable(atrium-shell
     src/text.cpp
     src/windows.cpp
     src/preview.cpp
+    src/menu.cpp
+    src/launchpad.cpp
+    src/ccicon.cpp
+    src/control_center.cpp
+    src/stage.cpp
+    src/pins.cpp
+    src/settings.cpp
 )
 
 # The helper owns its own X connection and publishes frames in shared memory.

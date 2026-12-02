@@ -32,7 +32,8 @@ struct BackdropFrame {
 };
 
 // Opens the helper's shared segment. Returns false when the helper is not
-// running yet.
-bool AttachBackdrop(BackdropFrame* frame);
+// running yet. The Launchpad's helper publishes under its own name, so the
+// segment to attach to is nameable.
+bool AttachBackdrop(BackdropFrame* frame, const char* name = "/atrium-shell-backdrop");
 
 } // namespace atrium

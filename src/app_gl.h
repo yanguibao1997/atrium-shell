@@ -5,13 +5,19 @@
 
 #include "apps.h"
 #include "backdrop.h"
+#include "control_center.h"
 #include "hover_wave.h"
+#include "launchpad.h"
+#include "menu.h"
 #include "overlay.h"
 #include "preview.h"
+#include "settings.h"
+#include "stage.h"
 #include "text.h"
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace atrium {
@@ -105,15 +111,41 @@ public:
     GlRenderer& operator=(const GlRenderer&) = delete;
 
     bool Init(OverlayWindow& win, int winW, int winH);
+    // The Launchpad's sheet window: its own context, its own backdrop helper.
+    bool Init(SheetWindow& sheet, int winW, int winH);
     const std::string& error() const { return error_; }
+
+    // Which helper's segment the backdrop attaches to: the dock's, or the
+    // Launchpad window's own (one helper per window).
+    void SetBackdropName(const char* name) { backdropName_ = name; }
 
     void UploadIcons(const std::vector<AppIcon>& apps);
 
     void RenderFrame(const Material& m, const DockLayout& layout, const std::vector<AppIcon>& apps,
                      const HoverWave& wave, float pointerX, float timeMs, LabelState& label,
-                     PreviewModel& preview);
+                     PreviewModel& preview, MenuModel& menu);
+
+    // The Launchpad's sheet alone: this renderer belongs to the sheet window,
+    // whose whole frame is the sheet on the glass.
+    void RenderSheet(const Material& m, LaunchpadModel& lp);
+
+    // The control centre, on the same sheet window: the model's draw list is
+    // executed against the live backdrop (RenderCC/DrawControlCenter).
+    void RenderCC(const Material& m, ControlCenterModel& cc);
+
+    // The stage strip, on its own narrow sheet window: the waiting windows'
+    // live pictures with their app badges. No backdrop helper serves it —
+    // the cards are pictures, not glass.
+    void RenderStage(const Material& m, StageModel& st);
+    // The settings panel, on the sheet window next to the Launchpad/CC.
+    void RenderSettings(const Material& m, SettingsModel& sm);
+
+    // A monitor change moved/resized the window this renderer draws into:
+    // the shaders size their coordinates by these.
+    void SetSize(int w, int h) { winW_ = w; winH_ = h; }
 
 private:
+    bool InitGl(int winW, int winH);
     bool LoadShaders();
     bool CreateBackdrop();
     void UpdateBackdrop();
@@ -123,15 +155,34 @@ private:
     // piece of glass (panel_glass_host.cpp PanelParams). `tail` is the Dock
     // label pointer (Tail uniform): tip x, half width, height, overlap.
     void ApplyGlass(const Material& m, float shapeL, float shapeT, float shapeR, float shapeB,
-                    float radius, const float tail[4]);
+                    float radius, const float tail[4], float fade = 0.f);
     void DrawIcons(const Material& m, const DockLayout& layout, const std::vector<AppIcon>& apps,
                    const HoverWave& wave, float pointerX);
     void DrawLabel(const Material& m, const LabelState& label);
     // The window preview panel and its cards, in the dock's own window.
     void DrawPreview(const Material& m, PreviewModel& preview);
+    void DrawMenu(const Material& m, MenuModel& menu);
+    // The Launchpad's glass sheet, its tiles, search field and page dots.
+    void DrawLaunchpad(const Material& m, LaunchpadModel& lp);
+    // The control centre's draw list: glass pieces, plates, text and icons.
+    void DrawControlCenter(const Material& m, ControlCenterModel& cc);
+    // The stage strip's cards: shadow, picture, app badge.
+    void DrawStage(const Material& m, StageModel& st);
+    void DrawSettings(const Material& m, SettingsModel& sm);
+
+    // One uploaded RGBA texture.
+    struct CcTex
+    {
+        unsigned tex = 0;
+        int w = 0, h = 0;
+    };
+    // Tinted CcIcon rasters, keyed "<glyph>@<rgba>"; text rasters keyed
+    // "<string>|<px>|<bold>". Both live for the renderer's lifetime.
+    std::unordered_map<std::string, CcTex> ccIcons_, ccTexts_;
 
     std::string error_;
     OverlayWindow* win_ = nullptr;
+    SheetWindow* sheet_ = nullptr; // set when this renderer is the sheet's
     int winW_ = 0, winH_ = 0;
     int barW_ = 0, barH_ = 0, headroom_ = 0;
     int barHeightPx_ = 60;
@@ -146,6 +197,19 @@ private:
     uint32_t labelTexGen_ = 0;   // inkGen the texture holds
     unsigned closeGlyphTex_ = 0; // the preview close button's x glyph
     int closeGlyphW_ = 0, closeGlyphH_ = 0;
+    std::vector<unsigned> menuTexs_;   // the open menu's row rasters
+    uint32_t menuTexGen_ = 0;          // menu gen the textures hold
+    const char* backdropName_ = "/atrium-shell-backdrop";
+    // The Launchpad's tile labels and search text (its renderer's window).
+    std::vector<unsigned> lpLabelTexs_;
+    std::vector<int> lpLabelW_, lpLabelH_;
+    unsigned lpQueryTex_ = 0;       // the search field's current text
+    std::string lpQueryShown_;
+    int lpQueryW_ = 0, lpQueryH_ = 0;
+    unsigned lpNoMatchTex_ = 0;     // "没有匹配的应用", rasterised once
+    int lpNoMatchW_ = 0, lpNoMatchH_ = 0;
+    unsigned lpPlaceholderTex_ = 0; // the search field's "搜索"
+    int lpPlaceholderW_ = 0, lpPlaceholderH_ = 0;
     std::vector<unsigned> iconTextures_;
     unsigned long rootPixmap_ = 0;
     bool haveBackdrop_ = false;

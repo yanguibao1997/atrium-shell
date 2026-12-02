@@ -6,10 +6,16 @@
 #include "app_gl.h"
 #include "apps.h"
 #include "backdrop.h"
+#include "control_center.h"
 #include "hover_wave.h"
 #include "launch.h"
+#include "launchpad.h"
+#include "menu.h"
 #include "overlay.h"
+#include "pins.h"
 #include "preview.h"
+#include "settings.h"
+#include "stage.h"
 #include "windows.h"
 
 #include <X11/Xlib.h>
@@ -17,9 +23,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cctype>
+#include <signal.h>
+#include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <execinfo.h>
 #include <string>
 #include <vector>
 
@@ -47,6 +57,97 @@ DockLayout ComputeLayout(const Material& m, const std::vector<AppIcon>& apps, fl
     return L;
 }
 
+// The app context menu, following Atrium's app_menus.cpp: the app's name on
+// top, 打开, then the desktop file's actions (the freedesktop "tasks", the
+// equivalent of the Windows jump list Atrium reads), then the pin toggle and
+// the close group.
+std::vector<MenuEntry> BuildAppMenu(const AppIcon& app, size_t windowCount, bool hasPid,
+                                    bool pinned)
+{
+    std::vector<MenuEntry> es;
+    MenuEntry header;
+    header.text = app.name;
+    header.header = true;
+    es.push_back(std::move(header));
+    es.push_back(MenuEntry{}); // separator
+
+    es.push_back({"打开", 1, false, false});
+    for (size_t i = 0; i < app.actions.size() && i < 8; ++i)
+        es.push_back({app.actions[i].name, 10 + int(i), false, false});
+
+    es.push_back(MenuEntry{});
+    es.push_back({pinned ? "从 Dock 中移除" : "在 Dock 中保留", pinned ? 111 : 110, false, false});
+    es.push_back({windowCount > 1 ? "关闭所有窗口" : "关闭窗口", 100, windowCount == 0, false});
+    es.push_back({"强制退出", 101, !hasPid, false});
+    return es;
+}
+
+// Atrium's force-close confirm (Close Program): a header naming the app, the
+// warning as a dimmed (unclickable) row, then the pair.
+std::vector<MenuEntry> BuildForceCloseMenu(const std::string& name)
+{
+    std::vector<MenuEntry> es;
+    es.push_back({"强制退出 " + name + "？", 0, false, true});
+    es.push_back({"未保存的内容将会丢失", 0, true, false});
+    es.push_back(MenuEntry{});
+    es.push_back({"强制退出", 102, false, false});
+    es.push_back({"取消", 103, false, false});
+    return es;
+}
+
+// Uninstallers and the like never belong in the dock's default slice (the
+// alphabetically-first entries would otherwise carry them).
+bool Junky(const std::string& s)
+{
+    std::string low;
+    low.reserve(s.size());
+    for (char c : s)
+        low.push_back(char(std::tolower((unsigned char)c)));
+    return low.find("uninst") != std::string::npos || s.find("卸载") != std::string::npos;
+}
+
+// The dock's own menu, on the empty capsule.
+std::vector<MenuEntry> BuildBarMenu()
+{
+    std::vector<MenuEntry> es;
+    es.push_back({"显示桌面", 200, false, false});
+    es.push_back({"任务管理器", 201, false, false});
+    es.push_back({"控制中心", 203, false, false});
+    es.push_back({"设置…", 204, false, false});
+    es.push_back(MenuEntry{});
+    es.push_back({"退出 Atrium Shell", 202, false, false});
+    return es;
+}
+
+// The Launchpad's dock tile: nine rounded dots on a clear plate, as macOS's.
+// A procedural glyph — no desktop entry carries one.
+AppIcon MakeLaunchpadTile()
+{
+    AppIcon a;
+    a.name = "启动台";
+    a.width = a.height = 128;
+    a.rgba.assign(size_t(128) * 128 * 4, 0);
+    auto inside = [](float px, float py, float cx, float cy, float half, float r) {
+        const float dx = std::max(std::fabs(px - cx) - half, 0.f);
+        const float dy = std::max(std::fabs(py - cy) - half, 0.f);
+        return std::sqrt(dx * dx + dy * dy) <= r;
+    };
+    for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 128; ++x)
+            for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < 3; ++r)
+                    // Round dots: pitch 42.7 with radius 13 leaves ~16px gaps
+                    // (a half-extent here made the dots merge into one blob).
+                    if (inside(float(x) + .5f, float(y) + .5f, float(c) * 42.7f + 21.3f,
+                               float(r) * 42.7f + 21.3f, 0.f, 13.f))
+                    {
+                        uint8_t* p = &a.rgba[(size_t(y) * 128 + x) * 4];
+                        p[0] = p[1] = p[2] = 250; // premultiplied white
+                        p[3] = 255;
+                    }
+    return a;
+}
+
 } // namespace
 
 int main()
@@ -55,19 +156,68 @@ int main()
     // is fully buffered and every log line would sit unseen until exit.
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
+    // Launched apps are our children: without a reaper each one that exits
+    // lingers as a zombie for the dock's lifetime. (system()'s own child can
+    // get reaped from under it, but its status is ignored everywhere.)
+    struct sigaction sa {};
+    sa.sa_handler = [](int) {
+        int st;
+        while (waitpid(-1, &st, WNOHANG) > 0)
+        {
+        }
+    };
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGCHLD, &sa, nullptr);
+
+    // A fault in any thread (the CC worker included) names its frames in the
+    // log — without a debugger on this machine this is the backtrace.
+    struct sigaction fa {};
+    fa.sa_handler = [](int) {
+        void* fr[32];
+        const int n = backtrace(fr, 32);
+        backtrace_symbols_fd(fr, n, 2);
+        _exit(99);
+    };
+    sigemptyset(&fa.sa_mask);
+    sigaction(SIGSEGV, &fa, nullptr);
+    sigaction(SIGBUS, &fa, nullptr);
+    sigaction(SIGILL, &fa, nullptr);
+    sigaction(SIGABRT, &fa, nullptr);
+
     Material mat;
-    auto apps = LoadDesktopApps(128);
-    if (apps.empty())
+    // Every launchable entry, for the Launchpad; the dock itself shows the
+    // Launchpad tile plus the first few apps.
+    auto allApps = LoadDesktopApps(128);
+    if (allApps.empty())
     {
         fprintf(stderr, "no desktop entries found\n");
         return 1;
     }
+    // The dock's apps: the pinned ones (the settings panel manages the list,
+    // persisted in the pins file), falling back to the first slice when
+    // nothing was ever pinned.
+    std::vector<std::string> pins = LoadPins();
     constexpr int kMaxApps = 16;
-    if (int(apps.size()) > kMaxApps)
-        apps.resize(kMaxApps);
+    auto FindApp = [&allApps](const std::string& id) -> const AppIcon* {
+        for (const AppIcon& a : allApps)
+            if (a.desktopId == id)
+                return &a;
+        return nullptr;
+    };
+    std::vector<AppIcon> apps;
+    apps.reserve(size_t(kMaxApps));
+    apps.push_back(MakeLaunchpadTile());
+    for (const std::string& id : pins)
+        if (const AppIcon* a = FindApp(id))
+            apps.push_back(*a);
+    if (pins.empty())
+        for (size_t i = 0; i < allApps.size() && int(apps.size()) < kMaxApps; ++i)
+            if (!Junky(allApps[i].name) && !Junky(allApps[i].exec))
+                apps.push_back(allApps[i]);
 
     const float scale = 1.f; // DIP -> px, 96 dpi assumed for now
-    const DockLayout layout = ComputeLayout(mat, apps, scale);
+    DockLayout layout = ComputeLayout(mat, apps, scale);
 
     // The window includes shadow room, the space magnified icons rise into,
     // and the hover label above them: the label is drawn in this same window
@@ -81,15 +231,22 @@ int main()
     // capsule.
     const int previewRoom = int(preview::kGapAboveDock + preview::kPad * 2 + preview::kCardPad * 2 +
                                 preview::kTitleH + preview::kImageH + 8.f * scale);
-    const int headroom =
-        int(mat.iconSize * scale * (mat.magnify - 1.f) + 40 * scale) + std::max(labelRoom, previewRoom);
+    // A context menu (the app menu: a header, a few groups, the close pair)
+    // is about as tall as a preview card panel; reserve its room so the
+    // common menu opens whole instead of scrolled.
+    const int menuRoom = int(menu::kGap + menu::kPad * 2 + menu::kHeaderH + menu::kSepH * 3 +
+                             menu::kRowH * 7);
+    const int headroom = int(mat.iconSize * scale * (mat.magnify - 1.f) + 40 * scale) +
+                         std::max({labelRoom, previewRoom, menuRoom});
     // Magnification pushes the outermost icons outwards by (mag-1)*range*0.5 on
     // each side; the glass has to be that much wider or the edge icons get
     // clipped (Atrium's StretchForMagnify). This is the width the CAPSULE
     // needs — the window itself widens to the whole monitor inside Create(),
-    // so the preview panel can expand toward the screen width.
-    const float stretchMax = (mat.magnify - 1.f) * layout.pitch * 2.3f;
-    const int capBandW = std::max(int(layout.barW + stretchMax + layout.inset * 2), 1);
+    // so the preview panel can expand toward the screen width. Both follow a
+    // pin change too (the app count changes the bar's width).
+    int capBandW = std::max(int(layout.barW + (mat.magnify - 1.f) * layout.pitch * 2.3f +
+                                layout.inset * 2),
+                            1);
     const int winH = barH + headroom;
 
     OverlayWindow win;
@@ -99,10 +256,10 @@ int main()
         fprintf(stderr, "overlay: %s\n", error.c_str());
         return 1;
     }
-    const int winW = win.info.winW; // the monitor's width
+    int winW = win.info.winW; // the monitor's width (follows a monitor change)
     // The capsule band, centred: the only part of the wide window that is the
     // dock. Everything beside it is empty and stays click-through.
-    const int capBandX = (winW - capBandW) / 2;
+    int capBandX = (winW - capBandW) / 2;
     // Only the capsule takes pointer input; the headroom above it — where the
     // magnified icons and the hover label rise — is click-through, as Atrium's
     // separate input surface is.
@@ -137,6 +294,63 @@ int main()
     }
     gl.UploadIcons(apps);
 
+    // The Launchpad: its own full-monitor window, GL context and backdrop
+    // helper (spawned when it opens, killed when it is gone). A failure here
+    // only costs the feature; the dock keeps running.
+    SheetWindow sheet;
+    GlRenderer glSheet;
+    LaunchpadModel launchpad;
+    ControlCenterModel cc;
+    SettingsModel settings; // the pinned-apps manager (the settings panel)
+    bool sheetOk = false;
+    if (sheet.Create(win.info.monX, win.info.monY, win.info.monW, win.info.monH, &error))
+    {
+        glSheet.SetBackdropName("/atrium-shell-backdrop-sheet");
+        if (glSheet.Init(sheet, win.info.monW, win.info.monH))
+        {
+            glSheet.UploadIcons(allApps);
+            launchpad.SetApps(allApps);
+            settings.SetApps(&allApps);
+            settings.SetPins(pins);
+            sheetOk = true;
+        }
+        else
+            fprintf(stderr, "launchpad gl: %s\n", glSheet.error().c_str());
+    }
+    else
+        fprintf(stderr, "launchpad window: %s\n", error.c_str());
+    bool sheetHelperUp = false;
+
+    // The stage strip: its own narrow window at the screen's left edge (not
+    // the sheet — the desktop stays interactive while it is up), with the
+    // cards' own pictures, so it needs no backdrop helper.
+    SheetWindow stageWin;
+    GlRenderer glStage;
+    StageModel stageModel;
+    bool stageOk = false;
+    {
+        const int stripW = int(stage::kStripW);
+        if (stageWin.Create(win.info.monX, win.info.monY, stripW, win.info.monH, &error))
+        {
+            if (glStage.Init(stageWin, stripW, win.info.monH))
+            {
+                glStage.UploadIcons(allApps);
+                stageModel.SetApps(&allApps);
+                stageOk = true;
+            }
+            else
+                fprintf(stderr, "stage gl: %s\n", glStage.error().c_str());
+        }
+        else
+            fprintf(stderr, "stage window: %s\n", error.c_str());
+    }
+    bool stageUp = false;    // the strip's window is mapped
+    unsigned long stageCardPress = 0; // the window a press landed on — held as
+                              // the window id, not the card index: the list
+                              // can reorder between press and release
+    int stageRectN = -1;    // the input shape applied now, -1 nothing yet
+    SheetWindow::InputRect stageRects[stage::kMaxEntries];
+
     printf("[dock] %d apps, bar %dx%d, capsule band %dpx, window %dx%d at (%d,%d), monitor %dx%d\n",
            int(apps.size()), int(layout.barW), barH, capBandW, winW, winH, win.info.winX,
            win.info.winY, win.info.monW, win.info.monH);
@@ -154,10 +368,249 @@ int main()
     PreviewModel preview;
     std::vector<ClientWindow> clientWindows; // refreshed on a slow timer
     double windowsAgeMs = 1e9;
+    double rrAgeMs = 0;       // since the last monitor-geometry poll
     int previewApp = -1;      // the app whose windows the preview shows
     bool previewPointerIn = false;
     int previewHover = -1;
-    int inputPreviewApp = -1; // which app's panel is in the input shape
+    MenuModel menu;           // the open context menu, if any
+    int menuApp = -1;         // the app the menu belongs to (-1: the bar menu)
+    int menuPid = 0;          // the process a confirmed force close kills
+    int menuPressRow = -1;    // the row a press landed on, awaiting release
+    OverlayWindow::InputRect inputRects[3]; // the input shape applied now
+    int inputN = -1;          // how many of them; -1 = nothing sent yet
+    std::vector<SheetWindow::Event> sheetEvents;
+
+    // Dock tile 0 is the Launchpad: it opens over everything, with its own
+    // backdrop helper serving the sheet's glass while it is up. The control
+    // centre shares that window and helper, so the two are mutually exclusive.
+    auto ToggleLaunchpad = [&]()
+    {
+        if (!sheetOk)
+            return;
+        if (!launchpad.Visible())
+        {
+            if (cc.Visible() && !cc.Closing())
+                cc.Close();
+            menu.Close();
+            if (preview.Visible())
+            {
+                preview.Clear();
+                previewApp = -1;
+            }
+            launchpad.Open(float(win.info.monW), float(win.info.monH));
+            sheet.Show();
+            if (!sheetHelperUp)
+            {
+                char cmd[640];
+                snprintf(cmd, sizeof(cmd),
+                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
+                         " /atrium-shell-capture-sheet.lock &",
+                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
+                         (unsigned long)sheet.window);
+                (void)system(cmd);
+                sheetHelperUp = true;
+            }
+            printf("[launchpad] open, %zu apps, %d pages\n", launchpad.Shown().size(),
+                   launchpad.Pages());
+        }
+        else if (!launchpad.Closing())
+        {
+            launchpad.Close();
+        }
+    };
+
+    // The control centre: a panel above the dock's right end, on the same
+    // sheet window as the Launchpad (one backdrop helper between them).
+    bool ccDragging = false;
+    std::string ccPressId;     // the hit a press landed on, awaiting release
+    std::string settingsPress; // the same for the settings panel
+    // A pin change (settings panel or a menu pick) rebuilds the dock's app
+    // list in place: layout, capsule band, icon textures, transient state.
+    auto RebuildDockApps = [&]()
+    {
+        apps.clear();
+        apps.reserve(size_t(kMaxApps));
+        apps.push_back(MakeLaunchpadTile());
+        for (const std::string& id : pins)
+            if (const AppIcon* a = FindApp(id))
+                apps.push_back(*a);
+        if (pins.empty())
+            for (size_t i = 0; i < allApps.size() && int(apps.size()) < kMaxApps; ++i)
+                if (!Junky(allApps[i].name) && !Junky(allApps[i].exec))
+                    apps.push_back(allApps[i]);
+        layout = ComputeLayout(mat, apps, scale);
+        capBandW = std::max(int(layout.barW + (mat.magnify - 1.f) * layout.pitch * 2.3f +
+                                layout.inset * 2),
+                            1);
+        capBandX = (winW - capBandW) / 2;
+        win.MakeCurrent();
+        gl.UploadIcons(apps);
+        inputN = -1; // the input shape follows the new band next frame
+        preview.Clear();
+        previewApp = -1;
+        hoveredNow = -1;
+        hoverMs = 0.0;
+        label = LabelState{};
+        ++labelGen;
+        menu.Close();
+        printf("[dock] rebuilt: %zu apps\n", apps.size());
+    };
+    auto AppPinned = [&pins](const std::string& id)
+    {
+        for (const std::string& p : pins)
+            if (p == id)
+                return true;
+        return false;
+    };
+    auto ApplyPins = [&]() // the pins changed: persist, sync the panel, rebuild
+    {
+        SavePins(pins);
+        settings.SetPins(pins);
+        RebuildDockApps();
+    };
+    auto ToggleCC = [&]()
+    {
+        if (!sheetOk)
+            return;
+        if (!cc.Visible())
+        {
+            if (launchpad.Visible() && !launchpad.Closing())
+                launchpad.Close();
+            menu.Close();
+            if (preview.Visible())
+            {
+                preview.Clear();
+                previewApp = -1;
+            }
+            // The panel's bottom sits 8 px above the capsule's top.
+            const float dockTopY =
+                float(win.info.winY + win.info.winH - barH - win.info.monY);
+            cc.Open(float(win.info.monW), float(win.info.monH), dockTopY);
+            sheet.Show();
+            if (!sheetHelperUp)
+            {
+                char cmd[640];
+                snprintf(cmd, sizeof(cmd),
+                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
+                         " /atrium-shell-capture-sheet.lock &",
+                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
+                         (unsigned long)sheet.window);
+                (void)system(cmd);
+                sheetHelperUp = true;
+            }
+            printf("[cc] open\n");
+        }
+        else if (!cc.Closing())
+        {
+            cc.Close();
+        }
+    };
+
+    // The settings panel: the pinned-apps manager on the same sheet, centred.
+    auto ToggleSettings = [&]()
+    {
+        if (!sheetOk)
+            return;
+        if (!settings.Visible())
+        {
+            if (launchpad.Visible() && !launchpad.Closing())
+                launchpad.Close();
+            if (cc.Visible() && !cc.Closing())
+                cc.Close();
+            menu.Close();
+            if (preview.Visible())
+            {
+                preview.Clear();
+                previewApp = -1;
+            }
+            settings.Open(win.info.monW, win.info.monH);
+            sheet.Show();
+            if (!sheetHelperUp)
+            {
+                char cmd[640];
+                snprintf(cmd, sizeof(cmd),
+                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
+                         " /atrium-shell-capture-sheet.lock &",
+                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
+                         (unsigned long)sheet.window);
+                (void)system(cmd);
+                sheetHelperUp = true;
+            }
+            printf("[settings] open\n");
+        }
+        else if (!settings.Closing())
+        {
+            settings.Close();
+        }
+    };
+
+    // A monitor change (a screen plugged, unplugged or re-arranged): the dock
+    // re-anchors to the newly chosen monitor. Everything that baked geometry
+    // at startup follows — the sheet and stage windows, the renderers' sizes,
+    // the capsule band, the backdrop helper's capture region. Transient
+    // surfaces close first: their layouts belong to the old monitor.
+    auto Reanchor = [&]()
+    {
+        if (!win.Reprobe())
+            return;
+        menu.Close();
+        preview.Clear();
+        previewApp = -1;
+        hoveredNow = -1;
+        hoverMs = 0.0;
+        label = LabelState{};
+        ++labelGen;
+        if (launchpad.Visible() && !launchpad.Closing())
+            launchpad.Close();
+        if (cc.Visible() && !cc.Closing())
+            cc.Close();
+        if (settings.Visible() && !settings.Closing())
+            settings.Close();
+
+        winW = win.info.winW;
+        capBandX = (winW - capBandW) / 2;
+        inputN = -1; // the input shape follows the new band next frame
+        gl.SetSize(winW, winH);
+        if (sheetOk)
+        {
+            sheet.MoveResize(win.info.monX, win.info.monY, win.info.monW, win.info.monH);
+            glSheet.SetSize(win.info.monW, win.info.monH);
+        }
+        if (stageOk)
+        {
+            const int stripW = int(stage::kStripW);
+            stageWin.MoveResize(win.info.monX, win.info.monY, stripW, win.info.monH);
+            glStage.SetSize(stripW, win.info.monH);
+            if (stageUp)
+            {
+                stageModel.Open(win.info.monH); // the cards re-lay to the new height
+                stageRectN = -1;
+            }
+        }
+        // The dock's backdrop helper captured the OLD region: the new monitor
+        // needs a new one. Kill the helper whose command line ends with this
+        // window's id — the sheet helper's line continues past its id, so it
+        // survives (the bracket also keeps this pkill from matching itself).
+        {
+            char kill[128];
+            snprintf(kill, sizeof(kill), "pkill -f 'atrium-shell-capture .* %lu$'",
+                     (unsigned long)win.window);
+            (void)system(kill);
+            const int capX = std::max(0, win.info.winX - kBackdropPad);
+            const int capY = std::max(0, win.info.winY - kBackdropPad);
+            const int capR =
+                std::min(win.info.winX + win.info.winW + kBackdropPad, win.info.screenW);
+            const int capB =
+                std::min(win.info.winY + win.info.winH + kBackdropPad, win.info.screenH);
+            char cmd[576];
+            snprintf(cmd, sizeof(cmd), "%s/atrium-shell-capture %d %d %d %d 10 %lu &", kHelperDir,
+                     capX, capY, capR - capX, capB - capY, (unsigned long)win.window);
+            (void)system(cmd);
+        }
+        printf("[dock] re-anchored: window %dx%d at (%d,%d), monitor %dx%d at (%d,%d)\n", winW,
+               winH, win.info.winX, win.info.winY, win.info.monW, win.info.monH, win.info.monX,
+               win.info.monY);
+    };
 
     while (running)
     {
@@ -168,6 +621,16 @@ int main()
 
         clicks.clear();
         running = win.Pump(&clicks);
+
+        // Monitor changes: polled on a slow timer (one round-trip per half
+        // second, the same cost as the pointer read below). A change
+        // re-anchors the dock, the sheet and the stage onto the new monitor.
+        rrAgeMs += dt;
+        if (rrAgeMs >= 500.0)
+        {
+            rrAgeMs = 0;
+            Reanchor();
+        }
 
         // Pointer in window coordinates.
         Display* d = (Display*)win.display;
@@ -187,6 +650,11 @@ int main()
         {
             pointerX = -1.f;
         }
+        // The Launchpad, the control centre or the settings panel owns the
+        // pointer while any is up: the dock below shows no wave, label or
+        // preview churn.
+        if (launchpad.Visible() || cc.Visible() || settings.Visible())
+            pointerX = -1.f;
 
         const float range = layout.pitch * 2.3f;
         wave.Update(pointerX, float(dt), mat.magnify, range);
@@ -207,6 +675,12 @@ int main()
                 }
             }
         }
+
+        // While a menu is open it owns the dock (Atrium's menus are modal):
+        // no label, no preview swap underneath it. The wave keeps following
+        // the pointer so the icon under the menu stays put.
+        if (menu.Visible())
+            hovered = -1;
 
         // The label appears after Atrium's kTooltipDelayMs on the same icon and
         // disappears at once when the pointer leaves or moves to another app.
@@ -344,6 +818,203 @@ int main()
         // user clicked on.
         for (const Click& c : clicks)
         {
+            // Wheel steps scroll the open menu (4 up, 5 down).
+            if (c.press && (c.button == 4 || c.button == 5))
+            {
+                if (menu.Visible())
+                    menu.Wheel(c.button == 4 ? 1.f : -1.f);
+                continue;
+            }
+
+            // Right press: open the context menu — the app's on an icon (its
+            // name, 打开, the desktop file's actions, the close group), the
+            // dock's own on the empty capsule.
+            if (c.press && c.button == 3)
+            {
+                int iconAt = -1;
+                for (size_t i = 0; i < apps.size(); ++i)
+                {
+                    const IconRect r = IconRectAt(mat, layout, wave, int(i), winW, winH);
+                    if (r.Contains(float(c.x), float(c.y)))
+                    {
+                        iconAt = int(i);
+                        break;
+                    }
+                }
+                std::vector<MenuEntry> entries;
+                if (iconAt >= 0 && !apps[size_t(iconAt)].exec.empty())
+                {
+                    const std::vector<ClientWindow> wins = WindowsForApp(
+                        ListClientWindows(d), apps[size_t(iconAt)].startupClass,
+                        apps[size_t(iconAt)].exec, apps[size_t(iconAt)].desktopId);
+                    bool hasPid = false;
+                    for (const ClientWindow& w : wins)
+                        hasPid = hasPid || w.pid > 0;
+                    entries = BuildAppMenu(apps[size_t(iconAt)], wins.size(), hasPid,
+                                           AppPinned(apps[size_t(iconAt)].desktopId));
+                    menuPid = !wins.empty() && wins.front().pid > 0 ? wins.front().pid : 0;
+                    menuApp = iconAt;
+                    // Atrium closes the preview when its jump list opens.
+                    if (preview.Visible())
+                    {
+                        preview.Clear();
+                        previewApp = -1;
+                    }
+                }
+                else
+                {
+                    entries = BuildBarMenu();
+                    menuPid = 0;
+                    menuApp = -1;
+                }
+                menu.Open(std::move(entries), float(c.x), float(winH - barH), winW);
+                menuPressRow = -1;
+                printf("[menu] open app=%d rows=%zu at %.0f,%.0f size %.0fx%.0f\n", iconAt,
+                       menu.entries().size(), menu.left(), menu.top(), menu.width(),
+                       menu.height());
+                continue;
+            }
+
+            // The open menu has the pointer: a pick is a press and a release
+            // on the same row (Atrium's GlassMenu); a press outside it closes
+            // the menu and swallows the click — the menu is modal for the dock.
+            if (menu.Visible())
+            {
+                if (c.button != 1)
+                    continue;
+                const int row = menu.RowAt(float(c.x), float(c.y));
+                if (c.press)
+                {
+                    menuPressRow = row;
+                    menu.SetHover(row);
+                    menu.SetPressed(row);
+                    if (row < 0)
+                        menu.Close();
+                }
+                else
+                {
+                    menu.SetPressed(-1);
+                    if (row >= 0 && row == menuPressRow)
+                    {
+                        const int id = menu.entries()[size_t(row)].id;
+                        if (id == 101 && menuApp >= 0)
+                        {
+                            // Atrium's force close asks first: the menu is
+                            // replaced in place with the confirm pair.
+                            menu.Open(BuildForceCloseMenu(apps[size_t(menuApp)].name),
+                                      menu.left() + menu.width() * 0.5f, float(winH - barH),
+                                      winW);
+                        }
+                        else
+                        {
+                            menu.Close();
+                            std::string err;
+                            if (id == 1) // 打开
+                            {
+                                const std::vector<ClientWindow> wins = WindowsForApp(
+                                    ListClientWindows(d), apps[size_t(menuApp)].startupClass,
+                                    apps[size_t(menuApp)].exec,
+                                    apps[size_t(menuApp)].desktopId);
+                                if (wins.empty())
+                                {
+                                    if (!LaunchExec(apps[size_t(menuApp)].exec, std::string(), &err))
+                                        fprintf(stderr, "[dock] launch %s: %s\n",
+                                                apps[size_t(menuApp)].name.c_str(), err.c_str());
+                                }
+                                else
+                                {
+                                    ActivateWindow(d, wins.front().id);
+                                }
+                            }
+                            else if (id >= 10 && id < 10 + 16) // a desktop action
+                            {
+                                const size_t a = size_t(id - 10);
+                                if (menuApp >= 0 && a < apps[size_t(menuApp)].actions.size() &&
+                                    !LaunchExec(apps[size_t(menuApp)].actions[a].exec,
+                                                std::string(), &err))
+                                    fprintf(stderr, "[dock] action: %s\n", err.c_str());
+                            }
+                            else if (id == 100) // 关闭窗口 / 关闭所有窗口
+                            {
+                                if (menuApp >= 0)
+                                    for (const ClientWindow& w : WindowsForApp(
+                                             ListClientWindows(d),
+                                             apps[size_t(menuApp)].startupClass,
+                                             apps[size_t(menuApp)].exec,
+                                             apps[size_t(menuApp)].desktopId))
+                                        CloseWindow(d, w.id);
+                            }
+                            else if (id == 110 || id == 111) // 在 Dock 中保留 / 从 Dock 中移除
+                            {
+                                if (menuApp >= 0 && menuApp < int(apps.size()))
+                                {
+                                    const std::string& app = apps[size_t(menuApp)].desktopId;
+                                    if (id == 110)
+                                    {
+                                        pins.push_back(app);
+                                        printf("[dock] pinned %s\n", app.c_str());
+                                    }
+                                    else
+                                        for (size_t k = 0; k < pins.size(); ++k)
+                                            if (pins[k] == app)
+                                            {
+                                                pins.erase(pins.begin() + long(k));
+                                                printf("[dock] unpinned %s\n", app.c_str());
+                                                break;
+                                            }
+                                    ApplyPins();
+                                }
+                            }
+                            else if (id == 102) // 强制退出, confirmed
+                            {
+                                if (menuPid > 0)
+                                {
+                                    kill(menuPid, SIGKILL);
+                                    printf("[dock] force closed pid %d\n", menuPid);
+                                }
+                            }
+                            else if (id == 200) // 显示桌面
+                            {
+                                for (const ClientWindow& w : ListClientWindows(d))
+                                    if (!w.minimized)
+                                        MinimizeWindow(d, w.id);
+                            }
+                            else if (id == 201) // 任务管理器
+                            {
+                                if (!LaunchExec("deepin-taskmanager", std::string(), &err))
+                                {
+                                    err.clear();
+                                    if (!LaunchExec("deepin-system-monitor", std::string(), &err))
+                                        fprintf(stderr, "[dock] task manager: %s\n", err.c_str());
+                                }
+                            }
+                            else if (id == 203) // 控制中心
+                            {
+                                ToggleCC();
+                            }
+                            else if (id == 204) // 设置…
+                            {
+                                ToggleSettings();
+                            }
+                            else if (id == 202) // 退出 Atrium Shell
+                            {
+                                running = false;
+                            }
+                            // id 103 (取消) and anything else: just close.
+                            clientWindows = ListClientWindows(d);
+                            windowsAgeMs = 0;
+                        }
+                    }
+                    menuPressRow = -1;
+                }
+                continue;
+            }
+
+            // Everything below acts on left presses only; releases are
+            // recorded for the menu.
+            if (!c.press || c.button != 1)
+                continue;
+
             // A card of the open preview takes the click first: raise that
             // window, or close it when the close button was hit (Atrium's
             // OnButtonUp). The panel hangs above the icons, so the icon test
@@ -370,6 +1041,13 @@ int main()
                 const IconRect r = IconRectAt(mat, layout, wave, int(i), winW, winH);
                 if (!r.Contains(float(c.x), float(c.y)))
                     continue;
+
+                // Tile 0 is the Launchpad: it opens it instead of an app.
+                if (i == 0 && apps[0].exec.empty())
+                {
+                    ToggleLaunchpad();
+                    break;
+                }
 
                 // Clicking a running app's icon, Atrium's rule
                 // (TaskModel::Impl::Activate) — the Windows taskbar's:
@@ -469,35 +1147,392 @@ int main()
             previewHover = -1;
         }
 
-        // The input shape follows what is on screen: the capsule band, and the
-        // preview panel while it is up. Anything else in the (monitor-wide)
-        // window is click-through to the windows below.
+        // The menu's pointer bookkeeping: which row is hovered, and Atrium's
+        // linger rule — a menu the pointer left for kLeaveMs closes itself.
+        // Coordinates come from the frame's pointer query in root space (the
+        // menu sits above the capsule, outside the pointerX band).
+        if (menu.Visible())
         {
-            if (preview.Visible())
+            const int mx = rootX - win.info.winX;
+            const int my = rootY - win.info.winY;
+            const bool insideMenu = mx >= std::floor(menu.left()) &&
+                                    mx < menu.left() + menu.width() &&
+                                    my >= std::floor(menu.top()) && my < menu.top() + menu.height();
+            // The menu opened from the bar, so the bar keeps it alive too: the
+            // pointer may sit on the icon it opened from, or travel back down
+            // to pick another one, without the menu vanishing under it.
+            const bool inside =
+                insideMenu || (mx >= capBandX && mx < capBandX + capBandW && my >= winH - barH);
+            const int hoverRow = menu.RowAt(float(mx), float(my));
+            menu.SetHover(hoverRow);
+            if (hoverRow >= 0)
+                menu.MarkVisible();
+            menu.NotePointer(inside, dt);
+            if (menu.ShouldClose())
+                menu.Close();
+        }
+
+        // The sheet window (the Launchpad, the control centre or the settings
+        // panel): input, animation. While it is up it covers the monitor and
+        // owns the clicks; the dock below just renders.
+        if (launchpad.Visible() || cc.Visible() || settings.Visible())
+        {
+            sheetEvents.clear();
+            if (!sheet.Pump(&sheetEvents))
+                running = false;
+        }
+        if (launchpad.Visible())
+        {
             {
-                const OverlayWindow::InputRect rects[2] = {
-                    {capBandX, winH - barH, capBandW, barH},
-                    {int(std::floor(preview.left())), int(std::floor(preview.top())),
-                     int(std::ceil(preview.width())), int(std::ceil(preview.height()))}};
-                // Only re-shape when the region actually changed: the request
-                // goes to the compositor.
-                if (previewApp != inputPreviewApp)
+                Display* sd = (Display*)sheet.display;
+                Window rr = 0, cr = 0;
+                int rx = 0, ry = 0, wx = 0, wy = 0;
+                unsigned int msk = 0;
+                if (XQueryPointer(sd, sheet.window, &rr, &cr, &rx, &ry, &wx, &wy, &msk))
+                    launchpad.SetHover(launchpad.TileAt(float(wx), float(wy)));
+                else
+                    launchpad.SetHover(-1);
+            }
+            for (const SheetWindow::Event& e : sheetEvents)
+            {
+                if (e.escape)
                 {
-                    win.SetInputRects(rects, 2);
-                    inputPreviewApp = previewApp;
+                    if (launchpad.Escape())
+                        printf("[launchpad] esc\n");
+                }
+                else if (e.backspace)
+                {
+                    launchpad.Backspace();
+                }
+                else if (e.enter)
+                {
+                    // Enter opens the best match (the first one shown).
+                    const int pick = launchpad.EnterPick();
+                    if (pick >= 0)
+                    {
+                        std::string err;
+                        if (!LaunchExec(launchpad.Shown()[size_t(pick)].exec, std::string(), &err))
+                            fprintf(stderr, "[launchpad] launch: %s\n", err.c_str());
+                        launchpad.Close();
+                    }
+                }
+                else if (!e.key.empty())
+                {
+                    launchpad.Type(e.key);
+                }
+                else if (e.press && (e.button == 4 || e.button == 5))
+                {
+                    launchpad.Wheel(e.button == 5 ? 1 : -1); // wheel down: next page
+                }
+                else if (e.press && e.button == 1)
+                {
+                    LaunchpadModel::Pick what = LaunchpadModel::Pick::Miss;
+                    const int tile = launchpad.Press(float(e.x), float(e.y), &what);
+                    if (what == LaunchpadModel::Pick::Launch && tile >= 0)
+                    {
+                        std::string err;
+                        if (!LaunchExec(launchpad.Shown()[size_t(tile)].exec, std::string(), &err))
+                            fprintf(stderr, "[launchpad] launch: %s\n", err.c_str());
+                        launchpad.Close();
+                    }
+                    else if (what == LaunchpadModel::Pick::Dismiss)
+                    {
+                        launchpad.Close();
+                    }
                 }
             }
-            else if (inputPreviewApp != -1)
+            if (!launchpad.Step(float(dt)))
             {
-                win.SetInputRect(capBandX, winH - barH, capBandW, barH);
-                inputPreviewApp = -1;
+                if (!cc.Visible()) // the sheet and its helper serve CC too
+                {
+                    sheet.Hide();
+                    if (sheetHelperUp)
+                    {
+                        // The bracket keeps this pattern from matching itself.
+                        (void)system("pkill -f 'atrium-shell-capture .*atrium-shel[l]-backdrop-sheet'");
+                        sheetHelperUp = false;
+                    }
+                }
+                printf("[launchpad] closed\n");
+            }
+        }
+        else if (cc.Visible())
+        {
+            // Hover and (mid-drag) the pointer's position, polled per frame —
+            // the sheet pump records no motion events.
+            {
+                Display* sd = (Display*)sheet.display;
+                Window rr = 0, cr = 0;
+                int rx = 0, ry = 0, wx = 0, wy = 0;
+                unsigned int msk = 0;
+                if (XQueryPointer(sd, sheet.window, &rr, &cr, &rx, &ry, &wx, &wy, &msk))
+                {
+                    cc.SetHover(cc.HitAt(float(wx), float(wy)));
+                    if (ccDragging)
+                        cc.DragAt(float(wx));
+                }
+                else
+                    cc.SetHover({});
+            }
+            for (const SheetWindow::Event& e : sheetEvents)
+            {
+                if (e.escape)
+                {
+                    cc.Escape();
+                    printf("[cc] esc\n");
+                }
+                else if (e.press && e.button == 1)
+                {
+                    const std::string id = cc.HitAt(float(e.x), float(e.y));
+                    ccPressId = id;
+                    cc.SetPressed(id);
+                    if (id.empty())
+                    {
+                        cc.Close(); // a press outside the panel dismisses it
+                    }
+                    else
+                    {
+                        ccDragging = cc.BeginDrag(id, float(e.x));
+                    }
+                }
+                else if (!e.press && e.button == 1)
+                {
+                    // A pick is a press and a release on the same hit; a
+                    // slider drag just ends.
+                    const std::string id = cc.HitAt(float(e.x), float(e.y));
+                    const bool wasDrag = ccDragging;
+                    ccDragging = false;
+                    cc.ClearPressed();
+                    if (!wasDrag && !ccPressId.empty() && id == ccPressId)
+                        cc.Activate(id);
+                    ccPressId.clear();
+                }
+            }
+            if (!cc.Step(dt))
+            {
+                if (!launchpad.Visible() && !settings.Visible())
+                {
+                    sheet.Hide();
+                    if (sheetHelperUp)
+                    {
+                        (void)system("pkill -f 'atrium-shell-capture .*atrium-shel[l]-backdrop-sheet'");
+                        sheetHelperUp = false;
+                    }
+                }
+                ccDragging = false;
+                ccPressId.clear();
+                printf("[cc] closed\n");
+            }
+        }
+        else if (settings.Visible())
+        {
+            // Hover, polled per frame (the pump records no motion events).
+            {
+                Display* sd = (Display*)sheet.display;
+                Window rr = 0, cr = 0;
+                int rx = 0, ry = 0, wx = 0, wy = 0;
+                unsigned int msk = 0;
+                if (XQueryPointer(sd, sheet.window, &rr, &cr, &rx, &ry, &wx, &wy, &msk))
+                    settings.SetHover(settings.HitAt(float(wx), float(wy)));
+                else
+                    settings.SetHover({});
+            }
+            for (const SheetWindow::Event& e : sheetEvents)
+            {
+                if (e.escape)
+                {
+                    settings.Escape();
+                    printf("[settings] esc\n");
+                }
+                else if (e.press && (e.button == 4 || e.button == 5))
+                {
+                    settings.Wheel(e.button == 5 ? 1 : -1);
+                }
+                else if (e.press && e.button == 1)
+                {
+                    settingsPress = settings.HitAt(float(e.x), float(e.y));
+                    settings.SetPressed(settingsPress);
+                    if (settingsPress.empty())
+                        settings.Close(); // a press outside the panel dismisses it
+                }
+                else if (!e.press && e.button == 1)
+                {
+                    const std::string id = settings.HitAt(float(e.x), float(e.y));
+                    settings.ClearPressed();
+                    if (!settingsPress.empty() && id == settingsPress)
+                        settings.Activate(id);
+                    settingsPress.clear();
+                }
+            }
+            if (!settings.Step(dt))
+            {
+                if (!launchpad.Visible() && !cc.Visible()) // the sheet serves all three
+                {
+                    sheet.Hide();
+                    if (sheetHelperUp)
+                    {
+                        (void)system("pkill -f 'atrium-shell-capture .*atrium-shel[l]-backdrop-sheet'");
+                        sheetHelperUp = false;
+                    }
+                }
+                settingsPress.clear();
+                printf("[settings] closed\n");
+            }
+            if (settings.TakePinsDirty())
+            {
+                pins = settings.Pins();
+                ApplyPins();
             }
         }
 
-        gl.RenderFrame(mat, layout, apps, wave, pointerX, float(ms), label, preview);
+        // The stage strip follows the control centre's 舞台管理器 switch: a
+        // narrow always-on-top window at the screen's left, the desktop
+        // around and under it staying interactive.
+        if (stageOk)
+        {
+            if (cc.StageOn() && !stageUp)
+            {
+                stageModel.Open(win.info.monH);
+                stageWin.Show(false); // no keyboard grab: other apps keep typing
+                stageUp = true;
+                stageRectN = -1;
+                printf("[stage] on\n");
+            }
+            else if (!cc.StageOn() && stageUp && !stageModel.Closing())
+                stageModel.Close(); // the fade below hides the window when done
+        }
+        if (stageUp)
+        {
+            std::vector<SheetWindow::Event> stageEvents;
+            if (!stageWin.Pump(&stageEvents))
+                running = false;
+            if (stageModel.Visible())
+            {
+                // Hover, polled per frame (the pump records no motion).
+                {
+                    Display* sd = (Display*)stageWin.display;
+                    Window rr = 0, cr = 0;
+                    int rx = 0, ry = 0, wx = 0, wy = 0;
+                    unsigned int msk = 0;
+                    if (XQueryPointer(sd, stageWin.window, &rr, &cr, &rx, &ry, &wx, &wy, &msk))
+                        stageModel.SetHover(stageModel.CardAt(float(wx), float(wy)));
+                    else
+                        stageModel.SetHover(-1);
+                }
+                for (const SheetWindow::Event& e : stageEvents)
+                {
+                    if (e.press && e.button == 4)
+                        stageModel.Wheel(-1); // wheel up: earlier cards
+                    else if (e.press && e.button == 5)
+                        stageModel.Wheel(1);
+                    else if (e.button == 1)
+                    {
+                        const int card = stageModel.CardAt(float(e.x), float(e.y));
+                        if (e.press)
+                        {
+                            stageCardPress =
+                                card >= 0 ? stageModel.cards()[size_t(card)].window : 0;
+                            printf("[stage] press card=%d -> 0x%lx\n", card, stageCardPress);
+                        }
+                        else if (card >= 0 &&
+                                 stageModel.cards()[size_t(card)].window == stageCardPress)
+                        {
+                            printf("[stage] click 0x%lx\n", stageCardPress);
+                            stageModel.Click(card, (Display*)stageWin.display);
+                        }
+                    }
+                }
+                if (!stageModel.Step(dt, (Display*)stageWin.display))
+                {
+                    stageWin.Hide();
+                    stageUp = false;
+                    stageRectN = -1;
+                    printf("[stage] off\n");
+                }
+                // The cards' boxes are the strip's only input; everything
+                // else passes through to the desktop beneath.
+                SheetWindow::InputRect rects[stage::kMaxEntries];
+                int n = 0;
+                for (const StageModel::BoxRect& r : stageModel.HitRects())
+                {
+                    if (n >= stage::kMaxEntries)
+                        break;
+                    rects[n++] = {int(r.x), int(r.y), int(r.w), int(r.h)};
+                }
+                bool same = n == stageRectN;
+                for (int i = 0; same && i < n; ++i)
+                    same = rects[i].x == stageRects[i].x && rects[i].y == stageRects[i].y &&
+                           rects[i].w == stageRects[i].w && rects[i].h == stageRects[i].h;
+                if (!same)
+                {
+                    stageWin.SetInputRects(rects, n);
+                    stageRectN = n;
+                    for (int i = 0; i < n; ++i)
+                        stageRects[i] = rects[i];
+                }
+            }
+        }
+
+        // The input shape follows what is on screen: the capsule band always,
+        // the preview panel while it is up, and the open menu. The rest of the
+        // monitor-wide window stays click-through. Re-shape only when a rect
+        // actually changed: the request goes to the compositor.
+        {
+            OverlayWindow::InputRect rects[3];
+            int n = 0;
+            rects[n++] = {capBandX, winH - barH, capBandW, barH};
+            if (preview.Visible())
+                rects[n++] = {int(std::floor(preview.left())), int(std::floor(preview.top())),
+                              int(std::ceil(preview.width())), int(std::ceil(preview.height()))};
+            if (menu.Visible())
+                rects[n++] = {int(std::floor(menu.left())), int(std::floor(menu.top())),
+                              int(std::ceil(menu.width())), int(std::ceil(menu.height()))};
+            bool same = n == inputN;
+            for (int i = 0; same && i < n; ++i)
+                same = rects[i].x == inputRects[i].x && rects[i].y == inputRects[i].y &&
+                       rects[i].w == inputRects[i].w && rects[i].h == inputRects[i].h;
+            if (!same)
+            {
+                win.SetInputRects(rects, n);
+                inputN = n;
+                for (int i = 0; i < n; ++i)
+                    inputRects[i] = rects[i];
+            }
+        }
+
+        gl.RenderFrame(mat, layout, apps, wave, pointerX, float(ms), label, preview, menu);
 
         win.MakeCurrent();
         win.SwapBuffers();
+
+        // The sheet renders above the dock while either surface is up.
+        if (launchpad.Visible())
+        {
+            glSheet.RenderSheet(mat, launchpad);
+            sheet.MakeCurrent();
+            sheet.SwapBuffers();
+        }
+        else if (cc.Visible())
+        {
+            glSheet.RenderCC(mat, cc);
+            sheet.MakeCurrent();
+            sheet.SwapBuffers();
+        }
+        else if (settings.Visible())
+        {
+            glSheet.RenderSettings(mat, settings);
+            sheet.MakeCurrent();
+            sheet.SwapBuffers();
+        }
+        // The stage renders on its own (it is not the sheet): both it and a
+        // sheet surface can draw in the same frame.
+        if (stageUp && stageModel.Visible() && !launchpad.Visible() && !cc.Visible() &&
+            !settings.Visible())
+        {
+            glStage.RenderStage(mat, stageModel);
+            stageWin.MakeCurrent();
+            stageWin.SwapBuffers();
+        }
 
         struct timespec ts{0, 7000000};
         nanosleep(&ts, nullptr);
