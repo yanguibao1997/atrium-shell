@@ -30,6 +30,7 @@ add_executable(atrium-shell
     src/apps.cpp
     src/app_gl.cpp
     src/backdrop.cpp
+    src/wintex.cpp
     src/launch.cpp
     src/text.cpp
     src/windows.cpp
@@ -45,7 +46,7 @@ add_executable(atrium-shell
 
 # The helper owns its own X connection and publishes frames in shared memory.
 add_executable(atrium-shell-capture src/capture_helper.cpp)
-target_link_libraries(atrium-shell-capture PRIVATE ${X11_LIBRARIES})
+target_link_libraries(atrium-shell-capture PRIVATE ${X11_LIBRARIES} Xext Xdamage xcb /usr/lib/x86_64-linux-gnu/libX11-xcb.so.1)
 target_link_directories(atrium-shell-capture PRIVATE ${X11_LIBRARY_DIRS})
 target_include_directories(atrium-shell-capture PRIVATE ${X11_INCLUDE_DIRS})
 target_link_libraries(atrium-shell-capture PRIVATE rt)
@@ -71,6 +72,9 @@ target_link_libraries(atrium-shell PRIVATE
     ${XRENDER_LIBRARIES}
     ${XRANDR_LIBRARIES}
     ${XEXT_LIBRARIES}
+    Xdamage
+    xcb
+    /usr/lib/x86_64-linux-gnu/libX11-xcb.so.1
     ${EGL_LIBRARIES}
     ${GL_LIBRARIES}
     ${PNG_LIBRARIES}

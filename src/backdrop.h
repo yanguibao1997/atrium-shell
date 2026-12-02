@@ -21,6 +21,7 @@ struct BackdropFrame {
     const volatile int* liveSeq = nullptr; // the helper's sequence counter, read every frame
     int width = 0, height = 0;
     int x = 0, y = 0; // region top-left in root coordinates
+    int scale = 1;    // root px per backdrop px (2 = the helper publishes half-res)
     int seq = 0;      // value of *liveSeq at the last read
 
     // Current sequence number, read from shared memory.
@@ -29,6 +30,11 @@ struct BackdropFrame {
     // Copies the frame into `out` (width*height*4, RGBA). Safe to call every
     // frame.
     void Copy(std::vector<uint8_t>* out) const;
+
+    // Drops the mapping. A restarted helper shm_unlinks and recreates the
+    // segment, so the old mapping would keep serving its frozen last frame
+    // forever; Detach lets a later AttachBackdrop reopen the segment by name.
+    void Detach();
 };
 
 // Opens the helper's shared segment. Returns false when the helper is not

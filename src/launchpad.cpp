@@ -5,15 +5,27 @@
 
 namespace atrium {
 
-LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip)
+LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip, bool fullscreen)
 {
-    // Atrium's windowed constants (launchpad_model.h): the reserves and cell
-    // caps the sheet's own size implies.
-    constexpr float kTopReserve = 126, kBottomReserve = 64;
-    constexpr float kMaxCellW = 168, kMaxCellH = 144;
+    // Atrium's constants (launchpad_model.h): the reserves and cell caps the
+    // surface's own size implies. Fullscreen works from the monitor, so the
+    // reserves grow (the search field sits higher over a taller grid) and a
+    // bigger icon is allowed (the clamp tops out at 104 DIP).
+    const float kTopReserve = fullscreen ? 154.f : 126.f;
+    const float kBottomReserve = fullscreen ? 140.f : 64.f;
+    const float kMaxCellW = fullscreen ? 240.f : 168.f;
+    const float kMaxCellH = fullscreen ? 184.f : 144.f;
 
     LaunchpadGrid grid;
-    if (wDip >= 1200 && hDip >= 720)
+    if (fullscreen)
+    {
+        grid.cols = 7;
+        grid.rows = 5;
+        grid.iconDip = std::clamp(std::min(wDip / 7.f * 0.42f,
+                                           (hDip - kTopReserve - kBottomReserve) / 5.f * 0.6f),
+                                  64.f, 104.f);
+    }
+    else if (wDip >= 1200 && hDip >= 720)
     {
         grid.cols = 7;
         grid.rows = 5;
@@ -33,7 +45,7 @@ LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip)
     }
     grid.perPage = grid.cols * grid.rows;
 
-    const float sideMargin = std::clamp(wDip * 0.06f, 16.f, 96.f);
+    const float sideMargin = fullscreen ? wDip * 0.1f : std::clamp(wDip * 0.06f, 16.f, 96.f);
     const float availW = std::max(1.f, wDip - 2 * sideMargin);
     const float availH = std::max(1.f, hDip - kTopReserve - kBottomReserve);
     grid.cellW = std::min(availW / float(grid.cols), kMaxCellW);
@@ -42,6 +54,7 @@ LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip)
     const float gridH = float(grid.rows) * grid.cellH;
     grid.gridLeft = (wDip - gridW) * 0.5f;
     grid.gridTop = kTopReserve + (availH - gridH) * 0.5f;
+    grid.maxCellW = kMaxCellW;
     return grid;
 }
 
@@ -60,15 +73,14 @@ void LaunchpadModel::Open(float monW, float monH)
 {
     monW_ = monW;
     monH_ = monH;
-    // Atrium's Size(): the sheet takes about two thirds of the work area,
-    // clamped; never into the kClear margin.
-    sheetW_ = std::min(std::clamp(monW * 0.62f, launchpad::kMinW, launchpad::kMaxW),
-                       monW - 2 * launchpad::kClear);
-    sheetH_ = std::min(std::clamp(monH * 0.66f, launchpad::kMinH, launchpad::kMaxH),
-                       monH - 2 * launchpad::kClear);
-    sheetX_ = (monW - sheetW_) * 0.5f;
-    sheetY_ = (monH - sheetH_) * 0.5f;
-    grid_ = ComputeLaunchpadGrid(sheetW_, sheetH_);
+    // Atrium's Size(), fullscreen branch: the sheet IS the monitor — the
+    // glass runs to its edges and the grid reserves what the search field
+    // and the page dots need.
+    sheetX_ = 0;
+    sheetY_ = 0;
+    sheetW_ = monW;
+    sheetH_ = monH;
+    grid_ = ComputeLaunchpadGrid(monW, monH, true);
     query_.clear();
     Filter();
     page_ = 0;

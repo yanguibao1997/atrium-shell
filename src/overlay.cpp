@@ -306,7 +306,13 @@ bool OverlayWindow::Pump(std::vector<Click>* clicks)
     {
         XEvent e;
         XNextEvent(d, &e);
-        if (e.type == ClientMessage)
+        if (hook_)
+            hook_(hookUd_, e);
+        // Quit on a message to THIS window (the WM's delete protocol). Root
+        // broadcasts (_NET_ACTIVE_WINDOW, _NET_RESTACK_WINDOW — delivered here
+        // because the wintex layer selects SubstructureNotify on the root for
+        // stack tracking) must not kill the surface.
+        if (e.type == ClientMessage && e.xclient.window == window)
             quit_ = true;
         else if (e.type == ButtonPress && clicks &&
                  (e.xbutton.button == Button1 || e.xbutton.button == Button3 ||
@@ -661,7 +667,13 @@ bool SheetWindow::Pump(std::vector<Event>* events)
     {
         XEvent e;
         XNextEvent(d, &e);
-        if (e.type == ClientMessage)
+        if (hook_)
+            hook_(hookUd_, e);
+        // Quit on a message to THIS window (the WM's delete protocol). Root
+        // broadcasts (_NET_ACTIVE_WINDOW, _NET_RESTACK_WINDOW — delivered here
+        // because the wintex layer selects SubstructureNotify on the root for
+        // stack tracking) must not kill the surface.
+        if (e.type == ClientMessage && e.xclient.window == window)
             quit_ = true;
         else if (e.type == ButtonPress && events &&
                  (e.xbutton.button == Button1 || e.xbutton.button == Button3 ||

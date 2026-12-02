@@ -64,12 +64,16 @@ public:
     bool Visible() const { return visible_; }
     bool Closing() const { return closing_; }
     double OpenAmount() const { return amount_; }
+    // The ink tones follow the glass behind the panel (Theme::For); the
+    // renderer measures the backdrop and hands the verdict here, before Step.
+    void SetInk(bool dark) { darkInk_ = dark; }
 
     // --- pointer ------------------------------------------------------------
     struct Rect { float x, y, w, h; };
     struct Hit { Rect r; std::string id; };
     std::string HitAt(float px, float py) const;
     void SetHover(const std::string& id) { hover_ = id; }
+    const std::string& Hover() const { return hover_; }
     void SetPressed(const std::string& id) { pressed_ = id; }
     void ClearPressed() { pressed_.clear(); }
     void Activate(const std::string& id); // the actions (pins mutations)
@@ -100,6 +104,7 @@ private:
     bool pinsDirty_ = false;
 
     bool visible_ = false, closing_ = false;
+    bool darkInk_ = false; // the ink tone set the current build uses
     double amount_ = 0;
     int monW_ = 0, monH_ = 0;
     float x0_ = 0, top_ = 0, h_ = 0; // the panel's sheet-px frame

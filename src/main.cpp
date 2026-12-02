@@ -25,11 +25,14 @@
 #include <cmath>
 #include <cctype>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <execinfo.h>
+#include <string.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -185,6 +188,27 @@ int main()
     sigaction(SIGILL, &fa, nullptr);
     sigaction(SIGABRT, &fa, nullptr);
 
+    // Xlib's default error handler prints and EXITS the process. Errors are
+    // expected here (windows die under us; NameWindowPixmap rejects
+    // unredirected windows every walk), so log and continue — with a
+    // backtrace for the UNEXPECTED classes, because a marshalling bug would
+    // otherwise be invisible. BadWindow/BadPixmap/BadDrawable/BadMatch are
+    // the day-to-day race class: quiet.
+    XSetErrorHandler([](Display* d, XErrorEvent* e) -> int {
+        (void)d;
+        const int code = e->error_code;
+        if (code == 3 || code == 4 || code == 8 || code == 9) // BWindow/BPixmap/BMatch/BDrawable
+            return 0;
+        void* fr[24];
+        const int n = backtrace(fr, 24);
+        backtrace_symbols_fd(fr, n, 2);
+        char buf[256];
+        snprintf(buf, sizeof buf, "[xerr] code %d, request %d, resource %#lx\n", code,
+                 e->request_code, (unsigned long)e->resourceid);
+        write(2, buf, strlen(buf));
+        return 0;
+    });
+
     Material mat;
     // Every launchable entry, for the Launchpad; the dock itself shows the
     // Launchpad tile plus the first few apps.
@@ -265,38 +289,10 @@ int main()
     // separate input surface is.
     win.SetInputRect(capBandX, winH - barH, capBandW, barH);
 
-    // Launch the capture helper for this window's region plus the backdrop
-    // margin: the glass displaces its samples by up to Refract px, so it needs
-    // real pixels beyond the window edge (Atrium's GlassRenderer::kPad = 64).
-    // The region is clamped to the virtual screen: a monitor at an edge (or
-    // the primary one furthest right) pushes the padded rect past it, and
-    // XGetImage fails on anything outside. The helper records the region it
-    // actually captured, and the renderer maps through that, so a clamp on
-    // any side stays correct.
-    {
-        const int capX = std::max(0, win.info.winX - kBackdropPad);
-        const int capY = std::max(0, win.info.winY - kBackdropPad);
-        const int capR = std::min(win.info.winX + win.info.winW + kBackdropPad, win.info.screenW);
-        const int capB = std::min(win.info.winY + win.info.winH + kBackdropPad, win.info.screenH);
-        const int capW = std::max(1, capR - capX);
-        const int capH = std::max(1, capB - capY);
-        char cmd[576];
-        snprintf(cmd, sizeof(cmd), "%s/atrium-shell-capture %d %d %d %d 10 %lu &", kHelperDir, capX,
-                 capY, capW, capH, (unsigned long)win.window);
-        (void)system(cmd);
-    }
-
-    GlRenderer gl;
-    if (!gl.Init(win, winW, winH))
-    {
-        fprintf(stderr, "gl: %s\n", gl.error().c_str());
-        return 1;
-    }
-    gl.UploadIcons(apps);
-
-    // The Launchpad: its own full-monitor window, GL context and backdrop
-    // helper (spawned when it opens, killed when it is gone). A failure here
-    // only costs the feature; the dock keeps running.
+    // The Launchpad sheet window (shared by the Launchpad, the control centre
+    // and the settings panel): created up front, because the dock's capture
+    // helper takes its id and goes heartbeat-only while a sheet surface covers
+    // the dock. A failure here only costs the feature; the dock keeps running.
     SheetWindow sheet;
     GlRenderer glSheet;
     LaunchpadModel launchpad;
@@ -320,6 +316,52 @@ int main()
     else
         fprintf(stderr, "launchpad window: %s\n", error.c_str());
     bool sheetHelperUp = false;
+
+    GlRenderer gl;
+    if (!gl.Init(win, winW, winH))
+    {
+        fprintf(stderr, "gl: %s\n", gl.error().c_str());
+        return 1;
+    }
+    gl.UploadIcons(apps);
+
+    // The dock's backdrop helper — the LEGACY shared-memory path only. The
+    // zero-copy window-texture path needs no helper at all, and which mode
+    // applies is decided by the renderer's first backdrop update, so the
+    // spawn is lazy: once per loop until it fires (or texture mode took
+    // over, in which case it never does). It captures this window's region
+    // plus the backdrop margin: the glass displaces its samples by up to
+    // Refract px, so it needs real pixels beyond the window edge (Atrium's
+    // GlassRenderer::kPad = 64). The region is clamped to the virtual
+    // screen; the helper records what it actually captured and the renderer
+    // maps through that.
+    bool dockHelperUp = false;
+    auto SpawnDockHelper = [&]()
+    {
+        // The mode is decided on the renderer's first backdrop update; until
+        // then spawn nothing (an early helper would start reading pixels the
+        // texture path never needs).
+        if (dockHelperUp || !gl.ModeDecided() || gl.UsingTextures())
+            return;
+        const int capX = std::max(0, win.info.winX - kBackdropPad);
+        const int capY = std::max(0, win.info.winY - kBackdropPad);
+        const int capR = std::min(win.info.winX + win.info.winW + kBackdropPad, win.info.screenW);
+        const int capB = std::min(win.info.winY + win.info.winH + kBackdropPad, win.info.screenH);
+        char cmd[640];
+        // 30 fps: the glass refracts live content — a window sliding behind
+        // the dock must not turn into a 10 fps slideshow inside the glass.
+        // The default segment and lock names are passed explicitly so the
+        // sheet window's id lands in argv[9] (sheetWatch), not argv[7]
+        // (shmName — a stray id there names a throwaway segment).
+        snprintf(cmd, sizeof(cmd),
+                 "%s/atrium-shell-capture %d %d %d %d 30 %lu /atrium-shell-backdrop"
+                 " /atrium-shell-capture.lock %lu &",
+                 kHelperDir, capX, capY, capR - capX, capB - capY, (unsigned long)win.window,
+                 (unsigned long)sheet.window);
+        (void)system(cmd);
+        dockHelperUp = true;
+        printf("[dock] legacy shm helper spawned\n");
+    };
 
     // The stage strip: its own narrow window at the screen's left edge (not
     // the sheet — the desktop stays interactive while it is up), with the
@@ -380,6 +422,55 @@ int main()
     int inputN = -1;          // how many of them; -1 = nothing sent yet
     std::vector<SheetWindow::Event> sheetEvents;
 
+    // Render-on-demand bookkeeping. The dock and the sheet redraw only when
+    // something visible changed; these remember what was last seen so a
+    // change is caught (the sheet pumps record no motion events, so hover
+    // and the animation amounts are compared against the previous frame).
+    bool dockLivePrev = false;
+    bool dockDirty = true;    // a rebuild (pins, re-anchor) needs one dock frame
+    bool sheetNeedsLatch = false; // sticky per-frame sheet redraw request
+    double lastDockSwapMs = -1e9, lastSheetSwapMs = -1e9;
+    int lpHoverPrev = -1;
+    double lpAmountPrev = -1, ccAmountPrev = -1, stAmountPrev = -1;
+    std::string ccHoverPrev, settingsHoverPrev;
+    unsigned long dockSwaps = 0, sheetSwaps = 0;
+    unsigned long dbgBusy = 0, dbgTrans = 0, dbgFloor = 0;
+    double dbgAgeMs = 0, lastFloorMs = -1e9;
+    const bool dbgRender = getenv("ATRIUM_RENDER_DEBUG") != nullptr;
+
+    // The sheet's backdrop helper. It captures what the glass refracts — the
+    // panel's own rect plus the sampling pad, not the whole monitor: a
+    // full-monitor capture costs hundreds of ms of server readback per frame
+    // and the refraction behind a moving window would crawl (the dock made
+    // that mistake once too; its own region stays small for the same reason).
+    auto SpawnSheetHelper = [&](float px, float py, float pw, float ph)
+    {
+        if (glSheet.UsingTextures())
+            return; // zero-copy window textures: no helper
+        char cmd[640];
+        const int x0 = std::max(win.info.monX, win.info.monX + int(px) - kBackdropPad);
+        const int y0 = std::max(win.info.monY, win.info.monY + int(py) - kBackdropPad);
+        const int x1 = std::min(win.info.monX + win.info.monW,
+                                win.info.monX + int(px + pw) + kBackdropPad);
+        const int y1 = std::min(win.info.monY + win.info.monH,
+                                win.info.monY + int(py + ph) + kBackdropPad);
+        // 15 fps, not the dock's 30: both helpers share the X server's
+        // serialized readback, and two 30 fps demands starve the dock's bigger
+        // reads (its 2624x496 region vs this ~1088x788 one). The sheet's glass
+        // is heavily blurred — a soft 15 fps smear behind it reads as smooth.
+        // The helper from the previous open left its segment behind; drop it
+        // BEFORE the renderer can attach, or the first ~1.5 s of the sheet
+        // samples that frozen corpse (stale-inode detect) instead of the live
+        // desktop — a visible dark flash at every open.
+        shm_unlink("/atrium-shell-backdrop-sheet");
+        snprintf(cmd, sizeof(cmd),
+                 "%s/atrium-shell-capture %d %d %d %d 15 %lu /atrium-shell-backdrop-sheet"
+                 " /atrium-shell-capture-sheet.lock &",
+                 kHelperDir, x0, y0, x1 - x0, y1 - y0, (unsigned long)sheet.window);
+        (void)system(cmd);
+        sheetHelperUp = true;
+    };
+
     // Dock tile 0 is the Launchpad: it opens over everything, with its own
     // backdrop helper serving the sheet's glass while it is up. The control
     // centre shares that window and helper, so the two are mutually exclusive.
@@ -400,16 +491,8 @@ int main()
             launchpad.Open(float(win.info.monW), float(win.info.monH));
             sheet.Show();
             if (!sheetHelperUp)
-            {
-                char cmd[640];
-                snprintf(cmd, sizeof(cmd),
-                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
-                         " /atrium-shell-capture-sheet.lock &",
-                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
-                         (unsigned long)sheet.window);
-                (void)system(cmd);
-                sheetHelperUp = true;
-            }
+                SpawnSheetHelper(launchpad.SheetX(), launchpad.SheetY(), launchpad.SheetW(),
+                                 launchpad.SheetH());
             printf("[launchpad] open, %zu apps, %d pages\n", launchpad.Shown().size(),
                    launchpad.Pages());
         }
@@ -446,6 +529,7 @@ int main()
         win.MakeCurrent();
         gl.UploadIcons(apps);
         inputN = -1; // the input shape follows the new band next frame
+        dockDirty = true;
         preview.Clear();
         previewApp = -1;
         hoveredNow = -1;
@@ -488,16 +572,7 @@ int main()
             cc.Open(float(win.info.monW), float(win.info.monH), dockTopY);
             sheet.Show();
             if (!sheetHelperUp)
-            {
-                char cmd[640];
-                snprintf(cmd, sizeof(cmd),
-                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
-                         " /atrium-shell-capture-sheet.lock &",
-                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
-                         (unsigned long)sheet.window);
-                (void)system(cmd);
-                sheetHelperUp = true;
-            }
+                SpawnSheetHelper(cc.left(), cc.bottom() - cc.shownH(), float(cc::kW), cc.shownH());
             printf("[cc] open\n");
         }
         else if (!cc.Closing())
@@ -526,16 +601,7 @@ int main()
             settings.Open(win.info.monW, win.info.monH);
             sheet.Show();
             if (!sheetHelperUp)
-            {
-                char cmd[640];
-                snprintf(cmd, sizeof(cmd),
-                         "%s/atrium-shell-capture %d %d %d %d 3 %lu /atrium-shell-backdrop-sheet"
-                         " /atrium-shell-capture-sheet.lock &",
-                         kHelperDir, win.info.monX, win.info.monY, win.info.monW, win.info.monH,
-                         (unsigned long)sheet.window);
-                (void)system(cmd);
-                sheetHelperUp = true;
-            }
+                SpawnSheetHelper(settings.left(), settings.top(), float(st::kW), settings.height());
             printf("[settings] open\n");
         }
         else if (!settings.Closing())
@@ -570,6 +636,7 @@ int main()
         winW = win.info.winW;
         capBandX = (winW - capBandW) / 2;
         inputN = -1; // the input shape follows the new band next frame
+        dockDirty = true;
         gl.SetSize(winW, winH);
         if (sheetOk)
         {
@@ -588,9 +655,12 @@ int main()
             }
         }
         // The dock's backdrop helper captured the OLD region: the new monitor
-        // needs a new one. Kill the helper whose command line ends with this
-        // window's id — the sheet helper's line continues past its id, so it
-        // survives (the bracket also keeps this pkill from matching itself).
+        // needs a new one. Only the legacy path has a helper; the texture
+        // path follows the region change by itself. Kill the helper whose
+        // command line ends with this window's id — the sheet helper's line
+        // continues past its id, so it survives (the bracket also keeps this
+        // pkill from matching itself).
+        if (!gl.UsingTextures())
         {
             char kill[128];
             snprintf(kill, sizeof(kill), "pkill -f 'atrium-shell-capture .* %lu$'",
@@ -602,9 +672,12 @@ int main()
                 std::min(win.info.winX + win.info.winW + kBackdropPad, win.info.screenW);
             const int capB =
                 std::min(win.info.winY + win.info.winH + kBackdropPad, win.info.screenH);
-            char cmd[576];
-            snprintf(cmd, sizeof(cmd), "%s/atrium-shell-capture %d %d %d %d 10 %lu &", kHelperDir,
-                     capX, capY, capR - capX, capB - capY, (unsigned long)win.window);
+            char cmd[640];
+            snprintf(cmd, sizeof(cmd),
+                     "%s/atrium-shell-capture %d %d %d %d 30 %lu /atrium-shell-backdrop"
+                     " /atrium-shell-capture.lock %lu &",
+                     kHelperDir, capX, capY, capR - capX, capB - capY, (unsigned long)win.window,
+                     (unsigned long)sheet.window);
             (void)system(cmd);
         }
         printf("[dock] re-anchored: window %dx%d at (%d,%d), monitor %dx%d at (%d,%d)\n", winW,
@@ -618,6 +691,9 @@ int main()
         const double ms = std::chrono::duration<double, std::milli>(now - start).count();
         const double dt = ms - lastMs;
         lastMs = ms;
+
+        // Legacy-path helper spawn: no-op once the texture mode is decided.
+        SpawnDockHelper();
 
         clicks.clear();
         running = win.Pump(&clicks);
@@ -1181,6 +1257,10 @@ int main()
             if (!sheet.Pump(&sheetEvents))
                 running = false;
         }
+        // The sheet's render-on-demand signal. Any input event redraws; the
+        // per-surface blocks below add hover changes and animation steps,
+        // and the render site adds a fresh backdrop frame.
+        bool sheetNeeds = !sheetEvents.empty();
         if (launchpad.Visible())
         {
             {
@@ -1192,6 +1272,11 @@ int main()
                     launchpad.SetHover(launchpad.TileAt(float(wx), float(wy)));
                 else
                     launchpad.SetHover(-1);
+            }
+            if (launchpad.Hover() != lpHoverPrev)
+            {
+                sheetNeeds = true; // hover is polled, not pumped: catch the change
+                lpHoverPrev = launchpad.Hover();
             }
             for (const SheetWindow::Event& e : sheetEvents)
             {
@@ -1255,6 +1340,12 @@ int main()
                 }
                 printf("[launchpad] closed\n");
             }
+            const double amt = launchpad.OpenAmount();
+            if (std::fabs(amt - lpAmountPrev) > 1e-3)
+            {
+                sheetNeeds = true; // the open/close fade is running
+                lpAmountPrev = amt;
+            }
         }
         else if (cc.Visible())
         {
@@ -1273,6 +1364,11 @@ int main()
                 }
                 else
                     cc.SetHover({});
+            }
+            if (cc.Hover() != ccHoverPrev)
+            {
+                sheetNeeds = true;
+                ccHoverPrev = cc.Hover();
             }
             for (const SheetWindow::Event& e : sheetEvents)
             {
@@ -1308,6 +1404,10 @@ int main()
                     ccPressId.clear();
                 }
             }
+            // The ink tones follow the glass behind the panel (Theme::For):
+            // the renderer measured the backdrop last frame.
+            if (sheetOk)
+                cc.SetInk(glSheet.SheetInkDark(mat));
             if (!cc.Step(dt))
             {
                 if (!launchpad.Visible() && !settings.Visible())
@@ -1323,6 +1423,14 @@ int main()
                 ccPressId.clear();
                 printf("[cc] closed\n");
             }
+            const double amt = cc.OpenAmount();
+            if (std::fabs(amt - ccAmountPrev) > 1e-3)
+            {
+                sheetNeeds = true;
+                ccAmountPrev = amt;
+            }
+            if (ccDragging)
+                sheetNeeds = true; // the slider follows the polled pointer
         }
         else if (settings.Visible())
         {
@@ -1336,6 +1444,11 @@ int main()
                     settings.SetHover(settings.HitAt(float(wx), float(wy)));
                 else
                     settings.SetHover({});
+            }
+            if (settings.Hover() != settingsHoverPrev)
+            {
+                sheetNeeds = true;
+                settingsHoverPrev = settings.Hover();
             }
             for (const SheetWindow::Event& e : sheetEvents)
             {
@@ -1364,6 +1477,8 @@ int main()
                     settingsPress.clear();
                 }
             }
+            if (sheetOk)
+                settings.SetInk(glSheet.SheetInkDark(mat));
             if (!settings.Step(dt))
             {
                 if (!launchpad.Visible() && !cc.Visible()) // the sheet serves all three
@@ -1377,6 +1492,12 @@ int main()
                 }
                 settingsPress.clear();
                 printf("[settings] closed\n");
+            }
+            const double amt = settings.OpenAmount();
+            if (std::fabs(amt - stAmountPrev) > 1e-3)
+            {
+                sheetNeeds = true;
+                stAmountPrev = amt;
             }
             if (settings.TakePinsDirty())
             {
@@ -1500,29 +1621,116 @@ int main()
             }
         }
 
-        gl.RenderFrame(mat, layout, apps, wave, pointerX, float(ms), label, preview, menu);
-
-        win.MakeCurrent();
-        win.SwapBuffers();
-
-        // The sheet renders above the dock while either surface is up.
-        if (launchpad.Visible())
+        // Render on demand. An unconditional swap makes the compositor
+        // re-composite this window every frame for an identical picture, and
+        // that constant background GPU load is what turned every backdrop
+        // readback into a pipeline stall — with a sheet open (a full-monitor
+        // window on top) it stalled the whole desktop. The last swapped frame
+        // stays on screen, so fewer swaps cannot flicker. Redraw while
+        // anything visible is live (pointer, label, preview, menu, a fresh
+        // backdrop frame) and once on every busy<->idle transition — the
+        // frame that erases a closing label or menu must still be drawn.
+        // The 500 ms floor keeps the backdrop's stale-reattach check (it runs
+        // inside the upload) alive when the helper dies under an idle window.
+        // It walks on its own clock, regardless of the gates below.
+        const bool floorDue = ms - lastFloorMs >= 500.0;
+        if (floorDue)
+            lastFloorMs = ms;
+        // "Live" = user-facing state that keeps moving. BackdropFresh is
+        // deliberately NOT part of it: consuming a fresh backdrop frame must
+        // not count as a busy<->idle transition (that would render twice per
+        // publish); a fresh frame simply forces the one redraw below.
+        const bool dockLive =
+            pointerX >= 0.f || wave.Amount() > 0.001f || label.visible ||
+            preview.Visible() || menu.Visible() || !clicks.empty() || dockDirty;
+        // 30 fps ceiling for everything but the interactive wave. The wave's
+        // decay after the pointer left, the busy<->idle transitions and a
+        // fresh backdrop used to render at loop rate (~140 fps) for the first
+        // few hundred ms of every sheet open — a burst of fullscreen recom-
+        // positions the whole desktop hiccuped on. A capped-out frame is
+        // skipped with dockLivePrev NOT updated, so a pending transition
+        // renders as soon as the cap allows (a dropped erase frame would
+        // leave a stale label or menu for up to the 500 ms floor otherwise).
+        const bool dockCappedOk = pointerX >= 0.f || ms - lastDockSwapMs >= 33.0;
+        if ((dockLive || dockLive != dockLivePrev || gl.BackdropFresh() || floorDue) &&
+            dockCappedOk)
         {
-            glSheet.RenderSheet(mat, launchpad);
-            sheet.MakeCurrent();
-            sheet.SwapBuffers();
+            if (dbgRender)
+            {
+                if (dockLive)
+                {
+                    ++dbgBusy;
+                    if (dbgBusy == 1)
+                        printf("[render] live frame: px %.0f wave %.3f label %d prev %d menu %d"
+                               " clicks %zu fresh %d dirty %d\n",
+                               pointerX, wave.Amount(), int(label.visible),
+                               int(preview.Visible()), int(menu.Visible()), clicks.size(),
+                               int(gl.BackdropFresh()), int(dockDirty));
+                }
+                else if (dockLive != dockLivePrev)
+                    ++dbgTrans;
+                else
+                    ++dbgFloor;
+            }
+            gl.RenderFrame(mat, layout, apps, wave, pointerX, float(ms), label, preview, menu);
+            win.MakeCurrent();
+            win.SwapBuffers();
+            dockDirty = false;
+            lastDockSwapMs = ms;
+            dockLivePrev = dockLive;
+            ++dockSwaps;
         }
-        else if (cc.Visible())
+
+        // The sheet renders above the dock while either surface is up — on
+        // demand like the dock: input, a hover change, an animation step, a
+        // fresh backdrop frame, or the idle floor. Static otherwise; the
+        // compositor keeps showing the last frame.
+        const bool sheetVisible = launchpad.Visible() || cc.Visible() || settings.Visible();
+        // 30 fps ceiling like the dock's, with the redraw requests latched:
+        // a capped-out frame keeps its request (the open/close fade, a
+        // click's pressed state) for the next frame instead of dropping it.
+        sheetNeedsLatch = sheetNeedsLatch || sheetNeeds;
+        if (sheetVisible &&
+            (sheetNeedsLatch || glSheet.BackdropFresh() || floorDue) &&
+            ms - lastSheetSwapMs >= 33.0)
         {
-            glSheet.RenderCC(mat, cc);
-            sheet.MakeCurrent();
-            sheet.SwapBuffers();
+            if (launchpad.Visible())
+            {
+                glSheet.RenderSheet(mat, launchpad);
+                sheet.MakeCurrent();
+                sheet.SwapBuffers();
+            }
+            else if (cc.Visible())
+            {
+                glSheet.RenderCC(mat, cc);
+                sheet.MakeCurrent();
+                sheet.SwapBuffers();
+            }
+            else if (settings.Visible())
+            {
+                glSheet.RenderSettings(mat, settings);
+                sheet.MakeCurrent();
+                sheet.SwapBuffers();
+            }
+            sheetNeedsLatch = false;
+            lastSheetSwapMs = ms;
+            ++sheetSwaps;
         }
-        else if (settings.Visible())
+
+        dbgAgeMs += dt;
+        if (dbgRender && dbgAgeMs >= 3000.0)
         {
-            glSheet.RenderSettings(mat, settings);
-            sheet.MakeCurrent();
-            sheet.SwapBuffers();
+            printf("[render] dock %.1f/s, sheet %.1f/s (px %.0f wave %.3f label %d prev %d "
+                   "menu %d clicks %zu fresh %d dirty %d | busy %lu trans %lu floor %lu)\n",
+                   double(dockSwaps) / (dbgAgeMs / 1000.0),
+                   double(sheetSwaps) / (dbgAgeMs / 1000.0), pointerX, wave.Amount(),
+                   int(label.visible), int(preview.Visible()), int(menu.Visible()),
+                   clicks.size(), int(gl.BackdropFresh()), int(dockDirty),
+                   dbgBusy, dbgTrans, dbgFloor);
+            dockSwaps = 0;
+            dbgBusy = dbgTrans = dbgFloor = 0;
+            sheetSwaps = 0;
+            dbgAgeMs = 0;
         }
         // The stage renders on its own (it is not the sheet): both it and a
         // sheet surface can draw in the same frame.

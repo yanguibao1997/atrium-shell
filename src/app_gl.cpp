@@ -8,10 +8,12 @@
 #include <GL/glcorearb.h>
 
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 
 #include <cstring>
 #include <fstream>
@@ -98,10 +100,19 @@ GlRenderer::~GlRenderer()
     // The GL context is gone by the time the window is destroyed; nothing to do.
 }
 
+// Defined below DrawGlass; RenderFrame's label ink needs it up here.
+static float GlassLuma(const Material& m, float backdropLuma);
+
 bool GlRenderer::Init(OverlayWindow& win, int winW, int winH)
 {
     win_ = &win;
     sheet_ = nullptr;
+    // The zero-copy backdrop: this connection's events (damage, stack
+    // changes) feed the window-texture set.
+    wintex_.Init((Display*)win.display, win.window);
+    win.SetEventHook(
+        [](void* ud, const XEvent& e) { static_cast<WindowTextureSet*>(ud)->NoteEvent(e); },
+        &wintex_);
     win.MakeCurrent();
     return InitGl(winW, winH);
 }
@@ -110,6 +121,10 @@ bool GlRenderer::Init(SheetWindow& sheet, int winW, int winH)
 {
     win_ = nullptr;
     sheet_ = &sheet;
+    wintex_.Init((Display*)sheet.display, sheet.window);
+    sheet.SetEventHook(
+        [](void* ud, const XEvent& e) { static_cast<WindowTextureSet*>(ud)->NoteEvent(e); },
+        &wintex_);
     sheet.MakeCurrent();
     return InitGl(winW, winH);
 }
@@ -175,7 +190,23 @@ bool GlRenderer::LoadShaders()
     if (!Link(vs, fs, &textProg_, &error_))
         return false;
     glDeleteShader(fs);
+
+    // The zero-copy backdrop compositor: places one window texture per draw.
+    const std::string compPath = ShaderPath("comp.frag");
+    if (!compPath.empty())
+    {
+        if (!Compile(GL_FRAGMENT_SHADER, ReadText(compPath), &fs, &error_))
+            return false;
+        if (!Link(vs, fs, &compProg_, &error_))
+            return false;
+        glDeleteShader(fs);
+    }
     glDeleteShader(vs);
+
+    auto C = [&](const char* n) { return glGetUniformLocation(compProg_, n); };
+    cu_.Tex = C("Tex");
+    cu_.Win = C("Win");
+    cu_.Region = C("Region");
 
     auto G = [&](const char* n) { return glGetUniformLocation(glassProg_, n); };
     gu_.Size = G("Size");
@@ -228,6 +259,202 @@ bool GlRenderer::CreateBackdrop()
     return true;
 }
 
+// Chooses between the zero-copy window-texture path and the shared-memory
+// capture helper, once. The texture path needs EGL image import (present on
+// Mesa/glamor — verified live on this machine); ATRIUM_BACKDROP=shm forces
+// the legacy path.
+void GlRenderer::DecideBackdropMode()
+{
+    backdropModeDecided_ = true;
+    // The window-texture path cannot see GL-application content on this
+    // stack (deepin-kwin presents client buffers through DRI3 without
+    // filling XComposite pixmaps — verified: redirected window pixmaps read
+    // blank white while the screen shows live content), so the shm helper
+    // stays the default. ATRIUM_BACKDROP=tex opts into the texture path for
+    // wallpaper-only experiments.
+    const char* mode = getenv("ATRIUM_BACKDROP");
+    if (mode && strcmp(mode, "tex") == 0)
+        useTextures_ = true;
+}
+
+void GlRenderer::EnsureBackdropFbo(int w, int h)
+{
+    if (backdropFbo_ == 0)
+        glGenFramebuffers(1, &backdropFbo_);
+    if (backdropW_ == w && backdropH_ == h && haveBackdrop_)
+        return;
+    glBindTexture(GL_TEXTURE_2D, backdropTex_);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    // Sampling past the region repeats the edge pixels — the GPU equivalent
+    // of the helper's ExtendEdges (the glass displacement pushes samples a
+    // few px past the captured area at the rim).
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindFramebuffer(GL_FRAMEBUFFER, backdropFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, backdropTex_,
+                           0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    backdropW_ = w;
+    backdropH_ = h;
+    haveBackdrop_ = true;
+}
+
+void GlRenderer::CompositeBackdrop()
+{
+    glBindFramebuffer(GL_FRAMEBUFFER, backdropFbo_);
+    glViewport(0, 0, backdropW_, backdropH_);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    // Window pixmaps carry premultiplied alpha (the X server's own rule), so
+    // this is source-over; uncovered pixels stay at the clear colour.
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glUseProgram(compProg_);
+    glBindVertexArray(quadVao_);
+    glUniform2f(cu_.Region, float(backdropW_), float(backdropH_));
+    glUniform1i(cu_.Tex, 0);
+    glActiveTexture(GL_TEXTURE0);
+    // Entries are topmost first (the walk descends the stacking order), so
+    // paint them bottom-up — later children of the root are higher, and a
+    // painter's pass needs the lowest window first.
+    const auto& es = wintex_.Entries();
+    for (auto it = es.rbegin(); it != es.rend(); ++it)
+    {
+        glUniform4f(cu_.Win, float(it->x - regionX_), float(it->y - regionY_), float(it->w),
+                    float(it->h));
+        glBindTexture(GL_TEXTURE_2D, it->tex);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindVertexArray(0);
+}
+
+float GlRenderer::FboRegionLuma(float x, float y, float w, float h)
+{
+    if (!haveBackdrop_ || backdropW_ <= 0 || backdropH_ <= 0)
+        return -1.f;
+    // The rect arrives in surface px; the target stores backdrop px
+    // (roiScale_ root px per backdrop px), so shrink it first.
+    const float s = roiScale_ > 0.f ? roiScale_ : 1.f;
+    const int x0 = std::max(0, int(x / s + roiX_)), y0 = std::max(0, int(y / s + roiY_));
+    const int x1 = std::min(backdropW_, int((x + w) / s + roiX_));
+    const int y1 = std::min(backdropH_, int((y + h) / s + roiY_));
+    if (x1 <= x0 || y1 <= y0)
+        return -1.f;
+    readback_.resize(size_t(x1 - x0) * (y1 - y0) * 4);
+    glBindFramebuffer(GL_FRAMEBUFFER, backdropFbo_);
+    // The target stores the region top-down from texture v=1, i.e. its rows
+    // are flipped in GL's bottom-up readback order; a mean ignores row order.
+    glReadPixels(x0, backdropH_ - y1, x1 - x0, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 readback_.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    double sum = 0;
+    long count = 0;
+    for (int sy = 0; sy < y1 - y0; sy += 2)
+        for (int sx = 0; sx < x1 - x0; sx += 2)
+        {
+            const uint8_t* p = &readback_[(size_t(sy) * (x1 - x0) + size_t(sx)) * 4];
+            sum += 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            ++count;
+        }
+    if (count == 0)
+        return -1.f;
+    return float(sum / double(count)) / 255.f;
+}
+
+void GlRenderer::TextureBackdrop()
+{
+    // The region: this surface's rect plus the sampling pad, clamped to the
+    // screen — the same rect the capture helper used to be spawned with. The
+    // sheet panels glass a different rect each time one opens (the hint).
+    int cx = 0, cy = 0, cw = 0, chh = 0;
+    if (sheet_ && hintW_ > 0 && hintH_ > 0)
+    {
+        const int mx = sheet_->MonX(), my = sheet_->MonY();
+        const int sw = sheet_->width(), sh = sheet_->height();
+        cx = std::max(mx, mx + int(hintX_) - kBackdropPad);
+        cy = std::max(my, my + int(hintY_) - kBackdropPad);
+        const int x1 = std::min(mx + sw, mx + int(hintX_ + hintW_) + kBackdropPad);
+        const int y1 = std::min(my + sh, my + int(hintY_ + hintH_) + kBackdropPad);
+        cw = std::max(1, x1 - cx);
+        chh = std::max(1, y1 - cy);
+    }
+    else if (win_)
+    {
+        cx = std::max(0, win_->info.winX - kBackdropPad);
+        cy = std::max(0, win_->info.winY - kBackdropPad);
+        const int x1 = std::min(win_->info.winX + win_->info.winW + kBackdropPad,
+                                win_->info.screenW);
+        const int y1 = std::min(win_->info.winY + win_->info.winH + kBackdropPad,
+                                win_->info.screenH);
+        cw = std::max(1, x1 - cx);
+        chh = std::max(1, y1 - cy);
+    }
+    else
+        return;
+
+    wintex_.SetRegion(cx, cy, cw, chh);
+    if (!wintex_.Refresh(eglGetCurrentDisplay(), eglGetCurrentContext()))
+    {
+        useTextures_ = false; // image import broke mid-run: fall back to the helper
+        printf("[backdrop] texture path broken; falling back to shm helper\n");
+        return;
+    }
+    roiScale_ = 1.f; // the window-texture target is full res
+    EnsureBackdropFbo(cw, chh);
+    regionX_ = cx;
+    regionY_ = cy;
+    // The glass maps window px into the texture with (px + RoiOrigin)/RoiSize;
+    // the window sits at (winX, winY) inside the region.
+    const int winX = sheet_ ? sheet_->MonX() : win_->info.winX;
+    const int winY = sheet_ ? sheet_->MonY() : win_->info.winY;
+    roiX_ = float(std::clamp(winX - cx, 0, cw - 1));
+    roiY_ = float(std::clamp(winY - cy, 0, chh - 1));
+    CompositeBackdrop();
+    glGenerateMipmap(GL_TEXTURE_2D);
+    renderedGen_ = wintex_.DamageGen();
+}
+
+// The C-tier fallback: without the helper the shm backdrop never attaches
+// and the glass would show its bare tint over whatever the compositor draws
+// under the window. _KDE_NET_WM_BLUR_BEHIND makes kwin blur whatever is
+// really behind this surface's window — the compositor's blur, not ours, so
+// degraded — but far closer to the intended look than an unblurred wall.
+// deepin-kwin keys on the property's presence; the value is a formality.
+void GlRenderer::BlurBehindFallback(bool healthy)
+{
+    Display* d = (Display*)(sheet_ ? sheet_->display : win_ ? win_->display : nullptr);
+    Window w = sheet_ ? (Window)sheet_->window : win_ ? (Window)win_->window : 0;
+    if (!d || !w)
+        return;
+    if (healthy)
+    {
+        helperDownAt_ = std::chrono::steady_clock::time_point::max();
+        if (!blurApplied_)
+            return;
+        XDeleteProperty(d, w, blurAtom_);
+        blurApplied_ = false;
+        printf("[backdrop] helper back; blur-behind fallback off\n");
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (helperDownAt_ == std::chrono::steady_clock::time_point::max())
+        helperDownAt_ = now;
+    if (blurApplied_ || now - helperDownAt_ < std::chrono::milliseconds(3000))
+        return;
+    if (!blurAtom_)
+        blurAtom_ = XInternAtom(d, "_KDE_NET_WM_BLUR_BEHIND", False);
+    const long one = 1;
+    XChangeProperty(d, w, blurAtom_, XA_CARDINAL, 32, PropModeReplace,
+                    (const unsigned char*)&one, 1);
+    blurApplied_ = true;
+    printf("[backdrop] helper down 3 s; blur-behind fallback on\n");
+}
+
 void GlRenderer::UpdateBackdrop()
 {
     void* display = sheet_ ? sheet_->display : win_ ? win_->display : nullptr;
@@ -238,30 +465,79 @@ void GlRenderer::UpdateBackdrop()
     else if (win_)
         win_->MakeCurrent();
 
+    if (!backdropModeDecided_)
+        DecideBackdropMode();
+    if (useTextures_)
+    {
+        TextureBackdrop();
+        return;
+    }
+
     if (!backdropAttached_)
     {
         backdropAttached_ = AttachBackdrop(&frame_, backdropName_);
         if (!backdropAttached_)
+        {
+            BlurBehindFallback(false); // still down: apply the fallback after the grace
             return; // the helper is not up yet; the glass shows its tint only
+        }
+        lastSeq_ = frame_.seq;
+        renderedSeq_ = lastSeq_; // nothing uploaded yet; the gate waits like the texture
+        backdropSeqAt_ = std::chrono::steady_clock::now();
     }
 
     // The helper bumps `seq` twice per frame; a mismatch means it is mid-write.
     const int seq = frame_.Seq();
-    if (seq == lastSeq_ || (seq & 1) != 0)
+    const auto now = std::chrono::steady_clock::now();
+    const bool fresh = seq != lastSeq_ && (seq & 1) == 0;
+    if (fresh)
+    {
+        lastSeq_ = seq;
+        backdropSeqAt_ = now;
+        BlurBehindFallback(true); // a frame arrived: the fallback property comes off
+    }
+    else
+    {
+        // Frozen for too long: this mapping is the old inode of a restarted
+        // helper (its replacement lives under the same name). Let go; the
+        // next frame reattaches to the live segment. A helper that died
+        // mid-write freezes at an odd seq — covered by the same branch.
+        if (seq != 0 && now - backdropSeqAt_ > std::chrono::milliseconds(1500))
+        {
+            frame_.Detach();
+            backdropAttached_ = false;
+            lastSeq_ = 0;
+            printf("[backdrop] sequence stale; reattaching\n");
+            BlurBehindFallback(false); // the helper stopped publishing
+        }
         return;
-    lastSeq_ = seq;
+    }
 
     frame_.Copy(&pixels_);
     const int w = frame_.width, h = frame_.height;
     if (w <= 0 || h <= 0)
         return;
+    // Env-gated probe: what the renderer actually received from the helper
+    // (a few sampled pixels from the published frame).
+    if (getenv("ATRIUM_BACKDROP_DEBUG"))
+    {
+        const int cx = w / 2, cy = h / 2;
+        const uint8_t* c = &pixels_[(size_t(cy) * w + cx) * 4];
+        const uint8_t* t = &pixels_[size_t(8) * w * 4 + size_t(w / 2) * 4];
+        printf("[backdrop-dbg] upload %dx%d roi=(%.0f,%.0f) scale=%d centre=(%d,%d,%d) top=(%d,%d,%d)\n",
+               w, h, roiX_, roiY_, frame_.scale, c[0], c[1], c[2], t[0], t[1], t[2]);
+    }
     // The helper records the region it actually captured (clamped to the
     // virtual screen); the window sits at (frame_.x, frame_.y) .. + (w, h)
-    // inside it. Clamp guards a stale helper still serving an old region.
+    // inside it. The helper may publish downsampled frames (scale in the
+    // header pad): a root px maps to 1/scale backdrop px. Clamp guards a
+    // stale helper still serving an old region.
     const int winX = sheet_ ? sheet_->MonX() : win_->info.winX;
     const int winY = sheet_ ? sheet_->MonY() : win_->info.winY;
-    roiX_ = float(std::clamp(winX - frame_.x, 0, w - 1));
-    roiY_ = float(std::clamp(winY - frame_.y, 0, h - 1));
+    const int sc = frame_.scale > 0 ? frame_.scale : 1;
+    roiScale_ = float(sc);
+    roiX_ = float(std::clamp((winX - frame_.x) / sc, 0, w - 1));
+    roiY_ = float(std::clamp((winY - frame_.y) / sc, 0, h - 1));
 
     glBindTexture(GL_TEXTURE_2D, backdropTex_);
     if (w != backdropW_ || h != backdropH_)
@@ -281,6 +557,7 @@ void GlRenderer::UpdateBackdrop()
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     haveBackdrop_ = true;
+    renderedSeq_ = seq; // this frame is in the texture: the gate may go idle
 }
 
 void GlRenderer::UploadIcons(const std::vector<AppIcon>& apps)
@@ -327,8 +604,24 @@ void GlRenderer::RenderFrame(const Material& m, const DockLayout& layout,
     // Decided here because this is where the latest frame lives.
     if (label.visible)
     {
-        label.darkInk = LabelInkIsDark(pixels_, backdropW_, backdropH_, roiX_, roiY_, label, m,
-                                       label.darkInk);
+        if (useTextures_)
+        {
+            const float backdrop = FboRegionLuma(label.x, label.y, label.w, label.h);
+            if (backdrop >= 0.f)
+            {
+                const float luma = GlassLuma(m, backdrop);
+                constexpr float kDarkInkAbove = 0.50f, kLightInkBelow = 0.42f;
+                if (!label.darkInk && luma > kDarkInkAbove)
+                    label.darkInk = true;
+                else if (label.darkInk && luma < kLightInkBelow)
+                    label.darkInk = false;
+            }
+        }
+        else
+        {
+            label.darkInk = LabelInkIsDark(pixels_, backdropW_, backdropH_, roiX_, roiY_, label,
+                                           m, label.darkInk, roiScale_);
+        }
     }
 
     // Premultiplied alpha over a transparent window: clear to zero.
@@ -381,19 +674,30 @@ void GlRenderer::ApplyGlass(const Material& m, float shapeL, float shapeT, float
     const float scale = 1.f;
     const float inset = 14.f * scale; // shadow room around the glass, DESIGN §4.1
 
+    // The backdrop may be published below root resolution (the helper's scale:
+    // root px per backdrop px). The shader samples (px + RoiOrigin)/RoiSize in
+    // window px, and a texture uv is unitless, so the origin and size go up in
+    // ROOT px — the GPU then resolves them against the real texture size.
+    // (Passing backdrop px here drew the glass from the region's wrong corner:
+    // the fullscreen Launchpad sheet showed the monitor's top-left quadrant
+    // magnified 2x, the dock capsule a smeared edge strip.)
+    const float bs = backdropW_ > 0 ? (roiScale_ > 0.f ? roiScale_ : 1.f) : 1.f;
+
     glUniform2f(gu_.Size, float(winW_), float(winH_));
     // The captured region starts kBackdropPad px above-left of the window —
     // less where the helper clamped it to the screen — so a window pixel maps
     // into the texture at (px + roi).
-    glUniform2f(gu_.RoiOrigin, roiX_, roiY_);
-    glUniform2f(gu_.RoiSize, float(backdropW_ > 0 ? backdropW_ : winW_ + kBackdropPad * 2),
-                float(backdropH_ > 0 ? backdropH_ : winH_ + kBackdropPad * 2));
+    glUniform2f(gu_.RoiOrigin, roiX_ * bs, roiY_ * bs);
+    glUniform2f(gu_.RoiSize, float(backdropW_ > 0 ? backdropW_ : winW_ + kBackdropPad * 2) * bs,
+                float(backdropH_ > 0 ? backdropH_ : winH_ + kBackdropPad * 2) * bs);
     glUniform1f(gu_.Radius, radius);
     glUniform1f(gu_.Edge, m.edge * scale);
     glUniform1f(gu_.Refract, m.refraction * scale);
     glUniform1f(gu_.Dispersion, m.dispersion);
-    // Atrium's own mapping (panel_glass_host.cpp): blur is mostly the mip level.
-    glUniform1f(gu_.BlurLod, 1.0f + 4.5f * m.blur);
+    // Atrium's own mapping (panel_glass_host.cpp): blur is mostly the mip
+    // level — of a FULL-RES backdrop. A half-res texture's texel is `scale`
+    // root px wide, so the same screen-space blur needs log2(scale) less.
+    glUniform1f(gu_.BlurLod, 1.0f + 4.5f * m.blur - std::log2(bs));
     glUniform1f(gu_.TintMix, 1.0f - m.transparency);
     glUniform4f(gu_.Tint, m.tintR, m.tintG, m.tintB, 1.f);
     glUniform1f(gu_.Highlight, m.highlight);
@@ -527,34 +831,73 @@ LabelState PlaceLabel(const Material& m, const DockLayout& layout, const HoverWa
     return l;
 }
 
-bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, float roiX, float roiY,
-                    const LabelState& label, const Material& m, bool wasDark)
+// Mean sRGB luma of a rect (surface px) inside the captured backdrop, sampled
+// every 2nd pixel (Atrium's RegionLuma). `scale` is the helper's root-px per
+// backdrop px (1 = full res): the surface rect maps into backdrop px first.
+// -1 when there is no backdrop yet.
+static float RegionBackdropLuma(const std::vector<uint8_t>& rgba, int imgW, int imgH, float roiX,
+                                float roiY, float x, float y, float w, float h, float scale = 1.f)
 {
     if (rgba.empty() || imgW <= 0 || imgH <= 0)
-        return wasDark;
-
-    // Atrium samples cells of ~20 DIP and flips with hysteresis; a label is
-    // one small region, so its mean over a few cells is the equivalent.
-    const int x0 = int(label.x + roiX);
-    const int y0 = int(label.y + roiY);
-    const int x1 = int(label.x + label.w + roiX);
-    const int y1 = int(label.y + label.h + roiY);
+        return -1.f;
+    const float s = scale > 0.f ? scale : 1.f;
+    const int x0 = int(x / s + roiX);
+    const int y0 = int(y / s + roiY);
+    const int x1 = int((x + w) / s + roiX);
+    const int y1 = int((y + h) / s + roiY);
     double sum = 0;
     long count = 0;
-    for (int y = std::max(0, y0); y < std::min(imgH, y1); y += 2)
+    for (int sy = std::max(0, y0); sy < std::min(imgH, y1); sy += 2)
     {
-        const uint8_t* row = &rgba[size_t(y) * size_t(imgW) * 4];
-        for (int x = std::max(0, x0); x < std::min(imgW, x1); x += 2)
+        const uint8_t* row = &rgba[size_t(sy) * size_t(imgW) * 4];
+        for (int sx = std::max(0, x0); sx < std::min(imgW, x1); sx += 2)
         {
-            const uint8_t* p = &row[size_t(x) * 4];
-            // sRGB luma, as Atrium's RegionLuma.
+            const uint8_t* p = &row[size_t(sx) * 4];
             sum += 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
             ++count;
         }
     }
     if (count == 0)
+        return -1.f;
+    return float(sum / double(count)) / 255.f;
+}
+
+// The ink rule for one region of glass: dark ink when the glass shows
+// something bright (GlassLuma), flipping with hysteresis so a boundary under
+// the panel does not flicker the tones.
+bool GlRenderer::InkDarkFor(const Material& m, float x, float y, float w, float h, bool& state)
+{
+    const float backdrop = useTextures_ ? FboRegionLuma(x, y, w, h)
+                                        : RegionBackdropLuma(pixels_, backdropW_, backdropH_,
+                                                             roiX_, roiY_, x, y, w, h, roiScale_);
+    if (backdrop < 0.f)
+        return state;
+    const float luma = GlassLuma(m, backdrop);
+    constexpr float kDarkInkAbove = 0.50f, kLightInkBelow = 0.42f;
+    if (!state && luma > kDarkInkAbove)
+        state = true;
+    else if (state && luma < kLightInkBelow)
+        state = false;
+    return state;
+}
+
+bool GlRenderer::SheetInkDark(const Material& m)
+{
+    // The panel models bake their tones before a render, so this reads the
+    // previous frame's backdrop — a frame stale at most, hysteresis absorbs
+    // it. The sampled band is the sheet's middle, where a panel's content
+    // sits (the Launchpad's grid, the CC's and settings' cards).
+    return InkDarkFor(m, winW_ * 0.25f, winH_ * 0.30f, winW_ * 0.50f, winH_ * 0.40f,
+                      sheetInkDark_);
+}
+
+bool LabelInkIsDark(const std::vector<uint8_t>& rgba, int imgW, int imgH, float roiX, float roiY,
+                    const LabelState& label, const Material& m, bool wasDark, float scale)
+{
+    const float backdrop = RegionBackdropLuma(rgba, imgW, imgH, roiX, roiY, label.x, label.y,
+                                              label.w, label.h, scale);
+    if (backdrop < 0.f)
         return wasDark;
-    const float backdrop = float(sum / double(count)) / 255.f;
     const float luma = GlassLuma(m, backdrop);
     constexpr float kDarkInkAbove = 0.50f, kLightInkBelow = 0.42f;
     if (!wasDark && luma > kDarkInkAbove)
@@ -616,6 +959,7 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
 
     const float px = preview.left(), py = preview.top();
     const float pw = preview.width(), ph = preview.height();
+    const bool dk = InkDarkFor(m, px, py, pw, ph, previewInkDark_); // ink follows the glass
 
     // The panel: the bar's own glass, one continuous body (Atrium paints the
     // preview's surface with c.panel, the same material as the bar).
@@ -636,9 +980,8 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
         const bool hovered = preview.Hover() == int(i);
         const bool overClose = hovered && preview.OverClose();
 
-        // Theme::For(false) — the light-ink theme the preview titles use —
-        // washes the hovered card with white at 0.20; the close plate turns
-        // red under the pointer (kCloseHot).
+        // Theme::For — the hovered card washes white at 0.20 (dark ink: black
+        // at 0.10); the close plate turns red under the pointer (kCloseHot).
         if (hovered && !overClose)
         {
             glUseProgram(iconProg_);
@@ -647,7 +990,8 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
             glUniform4f(iu_.Rect, c.x, c.y, c.w, c.h);
             glUniform1f(iu_.Alpha, 0.f);
             glUniform1f(iu_.Plate, 1.f);
-            glUniform4f(iu_.PlateColor, 0.20f, 0.20f, 0.20f, 0.20f); // premultiplied white
+            const float wa = dk ? 0.10f : 0.20f;
+            glUniform4f(iu_.PlateColor, dk ? 0.f : wa, dk ? 0.f : wa, dk ? 0.f : wa, wa);
             glUniform1f(iu_.Radius, preview::kCardR);
             glUniform1f(iu_.ClipRadius, 0.f);
             glUniform1f(iu_.Lift, 0.f);
@@ -749,8 +1093,12 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
             glUniform2f(tu_.Size, float(winW_), float(winH_));
             glUniform4f(tu_.Rect, textLeft, ty, float(c.titleW), float(c.titleH));
             const float inkA = 0.96f;
-            glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
-            glUniform4f(tu_.Halo, 0.f, 0.f, 0.f, 0.32f);
+            if (dk)
+                glUniform4f(tu_.Color, 0x11 / 255.f, 0x13 / 255.f, 0x17 / 255.f, inkA);
+            else
+                glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
+            glUniform4f(tu_.Halo, dk ? 1.f : 0.f, dk ? 1.f : 0.f, dk ? 1.f : 0.f,
+                        dk ? 0.35f : 0.32f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, c.titleTex);
             glUniform1i(tu_.Tex, 0);
@@ -771,7 +1119,10 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
             if (overClose)
                 glUniform4f(iu_.PlateColor, 0.91f * ca, 0.27f * ca, 0.23f * ca, ca);
             else
-                glUniform4f(iu_.PlateColor, ca, ca, ca, ca);
+            {
+                const float wa = dk ? ca * 0.5f : ca;
+                glUniform4f(iu_.PlateColor, dk ? 0.f : wa, dk ? 0.f : wa, dk ? 0.f : wa, wa);
+            }
             glUniform1f(iu_.Radius, 12.f);
             glUniform1f(iu_.ClipRadius, 0.f);
             glUniform1f(iu_.Lift, 0.f);
@@ -806,8 +1157,12 @@ void GlRenderer::DrawPreview(const Material& m, PreviewModel& preview)
                 const float gy = c.closeY + (c.closeH - closeGlyphH_) * 0.5f;
                 glUniform2f(tu_.Size, float(winW_), float(winH_));
                 glUniform4f(tu_.Rect, gx, gy, float(closeGlyphW_), float(closeGlyphH_));
-                const float ink = overClose ? 1.f : 0.85f;
-                glUniform4f(tu_.Color, ink, ink, ink, ink);
+                if (overClose)
+                    glUniform4f(tu_.Color, 1.f, 1.f, 1.f, 1.f);
+                else if (dk)
+                    glUniform4f(tu_.Color, 0x11 / 255.f, 0x13 / 255.f, 0x17 / 255.f, 0.85f);
+                else
+                    glUniform4f(tu_.Color, 0.85f, 0.85f, 0.85f, 0.85f);
                 glUniform4f(tu_.Halo, 0.f, 0.f, 0.f, 0.f);
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, closeGlyphTex_);
@@ -834,6 +1189,10 @@ void GlRenderer::DrawMenu(const Material& m, MenuModel& menu)
 
     const float x = menu.left(), y = menu.top();
     const float w = menu.width(), h = menu.height();
+
+    // The ink follows the glass (Theme::For): dark text and washes over a
+    // bright backdrop, light over a dark one.
+    const bool dk = InkDarkFor(m, x, y, w, h, menuInkDark_);
 
     // The body: the bar's own glass (Atrium paints the menu's surface with
     // c.panel over the same glass as the bar).
@@ -881,13 +1240,16 @@ void GlRenderer::DrawMenu(const Material& m, MenuModel& menu)
     // A plate fill (the hover/press wash, a separator line) in the icon
     // shader, as the preview's washes are.
     auto plate = [&](float rx, float ry, float rw, float rh, float radius, float a) {
+        // The wash flips to black at about half strength on dark ink
+        // (Theme::For: hover 0.20/0.10, press 0.28/0.16, divider 0.24/0.12).
+        const float wa = dk ? a * 0.5f : a;
         glUseProgram(iconProg_);
         glBindVertexArray(iconVao_);
         glUniform2f(iu_.Size, float(winW_), float(winH_));
         glUniform4f(iu_.Rect, rx, ry, rw, rh);
         glUniform1f(iu_.Alpha, 0.f);
         glUniform1f(iu_.Plate, 1.f);
-        glUniform4f(iu_.PlateColor, a, a, a, a); // premultiplied white
+        glUniform4f(iu_.PlateColor, dk ? 0.f : wa, dk ? 0.f : wa, dk ? 0.f : wa, wa);
         glUniform1f(iu_.Radius, radius);
         glUniform1f(iu_.ClipRadius, 0.f);
         glUniform1f(iu_.Lift, 0.f);
@@ -914,8 +1276,9 @@ void GlRenderer::DrawMenu(const Material& m, MenuModel& menu)
 
         const float rowH = e.header ? menu::kHeaderH : menu::kRowH;
         const bool hovered = menu.Hover() == int(i);
-        // Theme::For(false): hover wash white at 0.20, press at 0.28, faint
-        // ink at 0.56, header ink (subtext) at 0.76, text at 0.96.
+        // Theme::For: hover wash 0.20 (dark ink 0.10), press 0.28 (0.16),
+        // faint ink 0.56, header ink 0.76, text 0.96 — the plate lambda
+        // halves its alpha for the dark washes.
         if (hovered && !e.disabled)
             plate(x + r.x, top, r.w, rowH, plateR, 0.20f);
         if (menu.Pressed() == int(i) && !e.disabled)
@@ -931,8 +1294,12 @@ void GlRenderer::DrawMenu(const Material& m, MenuModel& menu)
             glBindVertexArray(quadVao_);
             glUniform2f(tu_.Size, float(winW_), float(winH_));
             glUniform4f(tu_.Rect, tx, ty, float(ink.width), float(ink.height));
-            glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
-            glUniform4f(tu_.Halo, 0.f, 0.f, 0.f, 0.32f);
+            if (dk)
+                glUniform4f(tu_.Color, 0x11 / 255.f, 0x13 / 255.f, 0x17 / 255.f, inkA);
+            else
+                glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
+            glUniform4f(tu_.Halo, dk ? 1.f : 0.f, dk ? 1.f : 0.f, dk ? 1.f : 0.f,
+                        dk ? 0.35f : 0.32f);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, menuTexs_[i]);
             glUniform1i(tu_.Tex, 0);
@@ -952,6 +1319,7 @@ void GlRenderer::RenderSheet(const Material& m, LaunchpadModel& lp)
         sheet_->MakeCurrent();
     else if (win_)
         win_->MakeCurrent();
+    SetRegionHint(lp.SheetX(), lp.SheetY(), float(lp.SheetW()), float(lp.SheetH()));
     UpdateBackdrop();
 
     glViewport(0, 0, winW_, winH_);
@@ -976,32 +1344,38 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
     const float x = lp.SheetX(), y = lp.SheetY();
     const float w = lp.SheetW(), h = lp.SheetH();
 
-    // The veil dims the whole monitor behind the sheet (Atrium kVeil = 0.45),
-    // so the sheet reads as the frontmost thing on screen.
-    {
-        glUseProgram(iconProg_);
-        glBindVertexArray(iconVao_);
-        glUniform2f(iu_.Size, float(winW_), float(winH_));
-        glUniform4f(iu_.Rect, 0.f, 0.f, float(winW_), float(winH_));
-        glUniform1f(iu_.Alpha, 0.f);
-        glUniform1f(iu_.Plate, 1.f);
-        glUniform4f(iu_.PlateColor, 0.f, 0.f, 0.f, 0.45f * a); // premultiplied black
-        glUniform1f(iu_.Radius, 0.f);
-        glUniform1f(iu_.ClipRadius, 0.f);
-        glUniform1f(iu_.Lift, 0.f);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
-    }
-
     // The sheet: the bar's own glass, fading in (Atrium's sheet.fade = 1-a).
+    // Fullscreen the glass runs to the monitor's edges — the frost is the
+    // material itself (its blur and tint over the real desktop), the way the
+    // reference's host glass reads. No veil: Atrium paints one only when the
+    // glass is unavailable, and ours never is while a helper serves.
     glUseProgram(glassProg_);
     glBindVertexArray(quadVao_);
     const float tail[4] = {0.f, 0.f, 0.f, 0.f};
     ApplyGlass(m, x, y, x + w, y + h, lp.Radius(), tail, 1.f - a);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glBindVertexArray(0);
+
+    // The ink follows the sheet's glass (the host's ink rule): dark where
+    // the blurred desktop behind reads bright. The band is the sheet's
+    // middle, where the grid sits.
+    bool dk = sheetInkDark_;
+    {
+        const float backdrop =
+            useTextures_ ? FboRegionLuma(x + w * 0.25f, y + h * 0.30f, w * 0.50f, h * 0.40f)
+                         : RegionBackdropLuma(pixels_, backdropW_, backdropH_, roiX_, roiY_,
+                                              x + w * 0.25f, y + h * 0.30f, w * 0.50f, h * 0.40f,
+                                              roiScale_);
+        if (backdrop > 0.f)
+        {
+            const float luma = GlassLuma(m, backdrop);
+            if (!dk && luma > 0.50f)
+                dk = true;
+            else if (dk && luma < 0.42f)
+                dk = false;
+            sheetInkDark_ = dk;
+        }
+    }
 
     // Icon textures sit in this renderer in the model's order; the label cache
     // is keyed by the source index too, so it is sized against ALL apps.
@@ -1013,16 +1387,24 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
         lpLabelH_.resize(all.size(), 0);
     }
 
-    auto plate = [&](float rx, float ry, float rw, float rh, float radius, float alpha) {
+    // A wash plate (hover, search field, page dots); `ink` marks the few
+    // plates that are ink-coloured (the caret) and skip the wash scaling.
+    auto plate = [&](float rx, float ry, float rw, float rh, float radius, float alpha,
+                     bool ink = false) {
         if (alpha <= 0.001f || rw <= 0 || rh <= 0)
             return;
+        const float wa = !ink && dk ? alpha * 0.55f : alpha;
         glUseProgram(iconProg_);
         glBindVertexArray(iconVao_);
         glUniform2f(iu_.Size, float(winW_), float(winH_));
         glUniform4f(iu_.Rect, rx, ry, rw, rh);
         glUniform1f(iu_.Alpha, 0.f);
         glUniform1f(iu_.Plate, 1.f);
-        glUniform4f(iu_.PlateColor, alpha, alpha, alpha, alpha);
+        if (ink && dk)
+            glUniform4f(iu_.PlateColor, 0x11 / 255.f * wa, 0x13 / 255.f * wa, 0x17 / 255.f * wa,
+                        wa);
+        else
+            glUniform4f(iu_.PlateColor, dk ? 0.f : wa, dk ? 0.f : wa, dk ? 0.f : wa, wa);
         glUniform1f(iu_.Radius, radius);
         glUniform1f(iu_.ClipRadius, 0.f);
         glUniform1f(iu_.Lift, 0.f);
@@ -1059,8 +1441,11 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
         const float dx = centered ? (winW_ - rw) * 0.5f - x : 0.f;
         (void)dx;
         glUniform4f(tu_.Rect, rx, ry, rw, rh);
-        glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
-        glUniform4f(tu_.Halo, 0.f, 0.f, 0.f, 0.32f);
+        if (dk)
+            glUniform4f(tu_.Color, 0x11 / 255.f, 0x13 / 255.f, 0x17 / 255.f, inkA);
+        else
+            glUniform4f(tu_.Color, inkA, inkA, inkA, inkA);
+        glUniform4f(tu_.Halo, dk ? 1.f : 0.f, dk ? 1.f : 0.f, dk ? 1.f : 0.f, dk ? 0.35f : 0.32f);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         glUniform1i(tu_.Tex, 0);
@@ -1096,8 +1481,8 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
         if (lpLabelTexs_[ui] == 0 && !all[ui].name.empty())
         {
             // The name is trimmed with an ellipsis at the tile's width — a full
-            // raster would run into the neighbour's (kMaxCellW is Atrium's cap).
-            const float maxW = std::min(launchpad::kMaxCellW, grid.cellW - 8.f);
+            // raster would run into the neighbour's (the layout's own cap).
+            const float maxW = std::min(grid.maxCellW, grid.cellW - 8.f);
             TextImage ink = RenderText(all[ui].name, launchpad::kLabel, "Sans", maxW);
             if (ink.width > 0)
             {
@@ -1127,6 +1512,30 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
     // --- the search field --------------------------------------------------
     const LaunchpadModel::Rect sr = lp.SearchRect();
     plate(x + sr.x, y + sr.y, sr.w, sr.h, sr.h * 0.5f, 0.26f * a); // t.hover * 1.3
+    // The magnifier at the field's left (Atrium paints it in the rect
+    // r.left+12 .. r.left+30, size 13, in t.subtext): rasterised once as
+    // white coverage, tinted per draw like the text.
+    if (lpSearchTex_ == 0)
+    {
+        TextImage g = CcIcon("search", 13);
+        if (g.width > 0)
+        {
+            glGenTextures(1, &lpSearchTex_);
+            glBindTexture(GL_TEXTURE_2D, lpSearchTex_);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g.width, g.height, 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, g.rgba.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            lpSearchW_ = g.width;
+            lpSearchH_ = g.height;
+        }
+    }
+    if (lpSearchTex_ && lpSearchW_ > 0)
+        text(lpSearchTex_, x + sr.x + 12, y + sr.y + (sr.h - float(lpSearchH_)) * 0.5f,
+             float(lpSearchW_), float(lpSearchH_), (dk ? 0.66f : 0.76f) * a);
     const float textLeft = x + sr.x + 36, textRight = x + sr.x + sr.w - 14;
     const float textMidY = y + sr.y + sr.h * 0.5f;
     const std::string& q = lp.Query();
@@ -1168,7 +1577,7 @@ void GlRenderer::DrawLaunchpad(const Material& m, LaunchpadModel& lp)
         text(lpQueryTex_, textLeft, textMidY - lpQueryH_ * 0.5f, float(lpQueryW_),
              float(lpQueryH_), 0.96f * a);
         // The caret, blinking at ~530 ms (Atrium uses the system's pace).
-        plate(textLeft + lpQueryW_ + 2, textMidY - 9, 1.5f, 18.f, 0.f, 0.96f * a);
+        plate(textLeft + lpQueryW_ + 2, textMidY - 9, 1.5f, 18.f, 0.f, 0.96f * a, true);
     }
     else
     {
@@ -1251,6 +1660,7 @@ void GlRenderer::RenderCC(const Material& m, ControlCenterModel& cc)
         sheet_->MakeCurrent();
     else if (win_)
         win_->MakeCurrent();
+    SetRegionHint(cc.left(), cc.bottom() - cc.shownH(), float(cc::kW), cc.shownH());
     UpdateBackdrop();
 
     glViewport(0, 0, winW_, winH_);
@@ -1563,6 +1973,11 @@ void GlRenderer::RenderSettings(const Material& m, SettingsModel& sm)
         sheet_->MakeCurrent();
     else if (win_)
         win_->MakeCurrent();
+    // The settings glass samples the live backdrop like the other sheet
+    // surfaces (the legacy path never refreshed it here — an omission this
+    // path depends on not having).
+    SetRegionHint(sm.left(), sm.top(), float(st::kW), sm.height());
+    UpdateBackdrop();
     glViewport(0, 0, winW_, winH_);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);

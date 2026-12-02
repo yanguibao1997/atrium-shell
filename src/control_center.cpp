@@ -21,11 +21,22 @@ using cc::kAppRowH, cc::kFooter, cc::kGap, cc::kHeader, cc::kMaxApps, cc::kMaxOu
     cc::kModR, cc::kModuleH, cc::kPad, cc::kRadius, cc::kRowH, cc::kSection, cc::kSliderH, cc::kTopH,
     cc::kW;
 
-// premultiplied white at alpha a, as bytes.
-constexpr uint32_t Grey(float a)
+// The ink tones follow the glass behind the panel (Theme::For): light ink is
+// white at the reference's alphas, dark ink is 0x111317 premultiplied. The
+// flag is copied from the model at BuildFrame's entry so every Grey() during
+// the build picks the right tone.
+bool g_darkInk = false;
+
+// Premultiplied ink or wash at alpha a, as bytes (A<<24|B<<16|G<<8|R).
+uint32_t Grey(float a)
 {
-    const uint32_t v = uint32_t(std::lround(std::clamp(a, 0.f, 1.f) * 255.f));
-    return v << 24 | v << 16 | v << 8 | v;
+    const uint32_t al = uint32_t(std::lround(std::clamp(a, 0.f, 1.f) * 255.f));
+    if (!g_darkInk)
+        return al << 24 | al << 16 | al << 8 | al;
+    auto pm = [al](float c) {
+        return uint32_t(std::lround(c * float(al)));
+    };
+    return al << 24 | pm(0x17 / 255.f) << 16 | pm(0x13 / 255.f) << 8 | pm(0x11 / 255.f);
 }
 
 // macOS accent blue, premultiplied.
@@ -38,9 +49,12 @@ uint32_t Accent(float a = 0.95f)
     return al << 24 | b << 16 | g << 8 | r;
 }
 
-constexpr uint32_t kText = Grey(0.96f), kSub = Grey(0.76f), kFaint = Grey(0.56f);
+#define kText Grey(0.96f)
+#define kSub Grey(0.76f)
+#define kFaint Grey(0.56f)
 
-// The theme's ink tones the reference uses (Theme::For(false)).
+// The theme's wash strengths the reference uses (Theme::For); the wash colour
+// itself flips inside Grey().
 constexpr float kHover = 0.20f, kPress = 0.28f, kDivider = 0.24f;
 
 // Scales a premultiplied colour (for the content's fade during a page swap).
@@ -734,6 +748,7 @@ Ctx ctx;
 
 void ControlCenterModel::BuildFrame()
 {
+    g_darkInk = darkInk_; // the tones follow the glass for this build
     draw_.clear();
     hits_.clear();
     const float e = PageFade();

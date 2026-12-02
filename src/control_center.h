@@ -76,6 +76,10 @@ public:
     // 0..1 while the pages swap: the content fades and slides over it.
     float PageFade() const;
 
+    // The ink tones follow the glass behind the panel (Theme::For): the
+    // renderer measures the backdrop and hands the verdict here, before Step.
+    void SetInk(bool dark) { darkInk_ = dark; }
+
     // --- lifecycle ----------------------------------------------------------
     void Open(int monW, int monH, float dockTopY); // dockTopY: the capsule's top, sheet px
     void Close();
@@ -141,6 +145,7 @@ private:
 
     // --- ui state -----------------------------------------------------------
     bool visible_ = false, closing_ = false;
+    bool darkInk_ = false; // the ink tone set the current build uses
     float amount_ = 0; // 0 hidden .. 1 open
     uint32_t gen_ = 1;
     int monW_ = 0, monH_ = 0;

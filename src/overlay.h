@@ -9,6 +9,8 @@
 //    the root window, which is the composited desktop without this window.
 #pragma once
 
+#include <X11/Xlib.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,6 +53,14 @@ public:
     // press inside the window appends its position (window px) to `clicks`.
     bool Pump(std::vector<Click>* clicks = nullptr);
 
+    // Every X event of this connection passes through the hook first — the
+    // backdrop's window-texture set watches root/damage events on it.
+    void SetEventHook(void (*fn)(void*, const XEvent&), void* ud)
+    {
+        hook_ = fn;
+        hookUd_ = ud;
+    }
+
     // GL entry points resolved after the context exists.
     void MakeCurrent();
     void SwapBuffers();
@@ -83,6 +93,8 @@ private:
     struct GlState;
     GlState* gl_ = nullptr;
     bool quit_ = false;
+    void (*hook_)(void*, const XEvent&) = nullptr;
+    void* hookUd_ = nullptr;
 };
 
 // Loads the composited root window into an RGBA buffer at (x, y, w, h) in root
@@ -134,6 +146,14 @@ public:
     };
     bool Pump(std::vector<Event>* events);
 
+    // The same event hook the dock window takes: the sheet renderer's
+    // window-texture set watches its connection.
+    void SetEventHook(void (*fn)(void*, const XEvent&), void* ud)
+    {
+        hook_ = fn;
+        hookUd_ = ud;
+    }
+
     void* display = nullptr;  // Display*
     unsigned long window = 0; // Window
     int width() const { return w_; }
@@ -151,6 +171,8 @@ private:
     bool visible_ = false;
     bool keyboardGrabbed_ = false;
     bool quit_ = false;
+    void (*hook_)(void*, const XEvent&) = nullptr;
+    void* hookUd_ = nullptr;
 };
 
 } // namespace atrium

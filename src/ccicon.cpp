@@ -226,6 +226,14 @@ bool pCheck(float x, float y)
     return InSeg(x, y, 0.24f, 0.54f, 0.44f, 0.74f, 0.06f) || InSeg(x, y, 0.44f, 0.74f, 0.78f, 0.3f, 0.06f);
 }
 
+bool pSearch(float x, float y)
+{
+    // A magnifier: the lens ring up-left, the handle to the lower right.
+    if (InRing(x, y, 0.42f, 0.42f, 0.22f, 0.09f, 0.f, float(2 * M_PI)))
+        return true;
+    return InSeg(x, y, 0.59f, 0.59f, 0.82f, 0.82f, 0.09f);
+}
+
 bool pStage(float x, float y)
 {
     // Two layered windows: the back one minus where the front covers it.
@@ -308,6 +316,8 @@ TextImage CcIcon(const std::string& key, int sizePx)
         painters[n++] = pCheck;
     else if (name == "stage")
         painters[n++] = pStage;
+    else if (name == "search")
+        painters[n++] = pSearch;
     else
         return img;
 

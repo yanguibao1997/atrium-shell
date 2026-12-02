@@ -12,14 +12,26 @@ namespace {
 using st::kBtn, st::kHeader, st::kPad, st::kRadius, st::kRowGap, st::kRowH, st::kSectionH,
     st::kTileCols, st::kTileGap, st::kTileH, st::kW;
 
-// premultiplied white at alpha a, as bytes (the control centre's tones).
-constexpr uint32_t Grey(float a)
+// The ink tones follow the glass behind the panel (Theme::For), as the
+// control centre's do: BuildFrame copies the model's verdict into this flag
+// so every Grey() during the build picks the right tone.
+bool g_darkInk = false;
+
+// Premultiplied ink or wash at alpha a, as bytes (A<<24|B<<16|G<<8|R).
+uint32_t Grey(float a)
 {
-    const uint32_t v = uint32_t(std::lround(std::clamp(a, 0.f, 1.f) * 255.f));
-    return v << 24 | v << 16 | v << 8 | v;
+    const uint32_t al = uint32_t(std::lround(std::clamp(a, 0.f, 1.f) * 255.f));
+    if (!g_darkInk)
+        return al << 24 | al << 16 | al << 8 | al;
+    auto pm = [al](float c) {
+        return uint32_t(std::lround(c * float(al)));
+    };
+    return al << 24 | pm(0x17 / 255.f) << 16 | pm(0x13 / 255.f) << 8 | pm(0x11 / 255.f);
 }
 
-constexpr uint32_t kText = Grey(0.96f), kSub = Grey(0.76f), kFaint = Grey(0.56f);
+#define kText Grey(0.96f)
+#define kSub Grey(0.76f)
+#define kFaint Grey(0.56f)
 constexpr float kHover = 0.20f, kPress = 0.28f, kDivider = 0.24f;
 
 } // namespace
@@ -138,6 +150,7 @@ float SettingsModel::ContentHeight() const
 
 void SettingsModel::BuildFrame()
 {
+    g_darkInk = darkInk_; // the tones follow the glass for this build
     draw_.clear();
     hits_.clear();
     if (!apps_)

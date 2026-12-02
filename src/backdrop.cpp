@@ -33,6 +33,22 @@ void BackdropFrame::Copy(std::vector<uint8_t>* out) const
     memcpy(out->data(), rgba, out->size());
 }
 
+void BackdropFrame::Detach()
+{
+    if (!rgba)
+        return;
+    // The mapping is the header plus the pixel block; `rgba` points one
+    // header in. The size formula matches AttachBackdrop's fstat exactly.
+    const int w = width > 0 ? width : 1, h = height > 0 ? height : 1;
+    munmap((void*)(rgba - sizeof(ShmHeader)), sizeof(ShmHeader) + size_t(w) * h * 4);
+    rgba = nullptr;
+    liveSeq = nullptr;
+    seq = 0;
+    width = height = 0;
+    x = y = 0;
+    scale = 1;
+}
+
 bool AttachBackdrop(BackdropFrame* frame, const char* name)
 {
     const int fd = shm_open(name, O_RDONLY, 0);
@@ -56,6 +72,7 @@ bool AttachBackdrop(BackdropFrame* frame, const char* name)
     frame->height = hdr->height;
     frame->x = hdr->x;
     frame->y = hdr->y;
+    frame->scale = hdr->pad[0] > 0 ? hdr->pad[0] : 1;
     // Keep a pointer to the live counter: copying the value once would make
     // every frame look like the same frame and the texture would never update.
     frame->liveSeq = &hdr->seq;

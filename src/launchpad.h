@@ -1,10 +1,11 @@
-// The Launchpad: the installed apps on a sheet of the bar's glass, centred on
-// the monitor, in pages of a grid, with a search field above and the page
-// dots below. Ported from atrium-desktop's Launchpad (ui/launchpad.*, MIT
-// License); its categories, folders and drag-arranging stay there — this
-// keeps the sheet, the pages, the search and the launch. The window that
-// carries the sheet is SheetWindow (overlay.h); this model owns the geometry
-// and the state, GlRenderer::DrawLaunchpad paints it, main.cpp feeds input.
+// The Launchpad: the installed apps on a sheet of the bar's glass covering
+// the whole monitor (Atrium's launchpadLayout fullscreen), in pages of a
+// grid, with a search field above and the page dots below. Ported from
+// atrium-desktop's Launchpad (ui/launchpad.*, MIT License); its categories,
+// folders and drag-arranging stay there — this keeps the sheet, the pages,
+// the search and the launch. The window that carries the sheet is
+// SheetWindow (overlay.h); this model owns the geometry and the state,
+// GlRenderer::DrawLaunchpad paints it, main.cpp feeds input.
 #pragma once
 
 #include "apps.h"
@@ -20,7 +21,7 @@ constexpr float kMinW = 680, kMaxW = 960, kMinH = 480, kMaxH = 660;
 constexpr float kMinRadius = 26, kClear = 24;
 constexpr float kSearchW = 280, kSearchH = 34, kSearchTop = 34;
 constexpr float kLabel = 12.5f, kLabelH = 18, kLabelGap = 8;
-constexpr float kMaxCellW = 168; // a tile's widest content (label ellipsis cap)
+constexpr float kMaxCellW = 168; // windowed: a tile's widest content
 constexpr float kDotsFromBottom = 40, kDotStep = 18, kDot = 4;
 constexpr float kOpenMs = 300, kCloseMs = 200;
 } // namespace launchpad
@@ -28,11 +29,13 @@ constexpr float kOpenMs = 300, kCloseMs = 200;
 struct LaunchpadGrid {
     int cols = 0, rows = 0, perPage = 0;
     float iconDip = 0, cellW = 0, cellH = 0, gridLeft = 0, gridTop = 0;
+    float maxCellW = 0; // the tile-content ellipsis cap this layout implies
 };
 
-// Atrium's ComputeLaunchpadGrid, windowed branch (its fullscreen branch
-// stays there): bigger screens get seven by five with 64 px icons.
-LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip);
+// Atrium's ComputeLaunchpadGrid (launchpad_model.h): the windowed branch
+// sizes from a centred sheet; the fullscreen branch from the whole monitor
+// (seven by five, icons 64..104, 10% side margins, 154/140 reserves).
+LaunchpadGrid ComputeLaunchpadGrid(float wDip, float hDip, bool fullscreen = false);
 
 class LaunchpadModel {
 public:
@@ -59,7 +62,8 @@ public:
     float SheetY() const { return sheetY_; }
     float SheetW() const { return sheetW_; }
     float SheetH() const { return sheetH_; }
-    float Radius() const { return launchpad::kMinRadius; }
+    // Fullscreen layout: the sheet is the monitor, corners and all.
+    float Radius() const { return 0.f; }
     const LaunchpadGrid& grid() const { return grid_; }
 
     int Page() const { return page_; }
