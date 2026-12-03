@@ -1,0 +1,30 @@
+CMakeLists.txt
+  s_9288e3df5ce4ff::t_d9c017687aee98 45
+src/topbar.h
+  s_9288e3df5ce4ff::t_e7b7f538a659ca 1-131
+src/topbar.cpp
+  s_9288e3df5ce4ff::t_81fe77d86cfe8d 1-4,6-461
+  s_9288e3df5ce4ff::t_a95574016eac35 5
+src/main.cpp
+  s_9288e3df5ce4ff::t_a6caa12ed69dd6 683-689
+  s_9288e3df5ce4ff::t_358354faf40b62 19
+  s_9288e3df5ce4ff::t_efc88945d2a91b 742-745
+  s_9288e3df5ce4ff::t_92ce595621e154 1782-1854
+  s_9288e3df5ce4ff::t_fa8a77b9478550 397-421
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.2",
+  "base_commit_sha": "05b2db184569bbaefc232f4d28a6c9befb19362b",
+  "prompts": {},
+  "sessions": {
+    "s_9288e3df5ce4ff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "64f824ba-f453-47af-ad33-58a07a20ba6c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "yanguibao <yanguibao@jtexpress.com>"
+    }
+  }
+}
