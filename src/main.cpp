@@ -16,6 +16,7 @@
 #include "preview.h"
 #include "settings.h"
 #include "stage.h"
+#include "topbar.h"
 #include "windows.h"
 
 #include <X11/Xlib.h>
@@ -393,6 +394,31 @@ int main()
     int stageRectN = -1;    // the input shape applied now, -1 nothing yet
     SheetWindow::InputRect stageRects[stage::kMaxEntries];
 
+    // The top bar (path A): the 44 px menu-bar strip the deepin taskbar
+    // vacated when it went "keep hidden". Its strut keeps the workarea's top
+    // edge at 44 px — exactly where the deepin bar kept it — so maximised
+    // windows never move: the migration is invisible to the desktop. It
+    // follows the dock's monitor through Reanchor, and a failure here only
+    // costs the feature.
+    TopBarModel topbarModel;
+    TopBarWindow topbar;
+    bool topbarOk = false;
+    {
+        std::string tbErr;
+        if (topbar.Create(win.info.monX, win.info.monY, win.info.monW, 44, &tbErr))
+        {
+            topbarOk = true;
+            topbarModel.SetBarSize(win.info.monW, 44);
+            topbarModel.TickClock();
+        }
+        else
+            fprintf(stderr, "topbar: %s\n", tbErr.c_str());
+    }
+    bool topbarUp = false;       // the window is mapped now
+    bool fullscreenAny = false;  // the 500 ms fullscreen poll's answer
+    int topbarHoverPrev = -1;
+    bool topbarDirty = true;
+
     printf("[dock] %d apps, bar %dx%d, capsule band %dpx, window %dx%d at (%d,%d), monitor %dx%d\n",
            int(apps.size()), int(layout.barW), barH, capBandW, winW, winH, win.info.winX,
            win.info.winY, win.info.monW, win.info.monH);
@@ -654,6 +680,13 @@ int main()
                 stageRectN = -1;
             }
         }
+        if (topbarOk)
+        {
+            // The bar and its strut follow the dock's monitor.
+            topbar.MoveResize(win.info.monX, win.info.monY, win.info.monW, 44);
+            topbarModel.SetBarSize(win.info.monW, 44);
+            topbarDirty = true;
+        }
         // The dock's backdrop helper captured the OLD region: the new monitor
         // needs a new one. Only the legacy path has a helper; the texture
         // path follows the region change by itself. Kill the helper whose
@@ -706,6 +739,10 @@ int main()
         {
             rrAgeMs = 0;
             Reanchor();
+            // The top bar's fullscreen retreat rides the same slow poll: one
+            // walk of the managed-window list per half second.
+            if (topbarOk)
+                fullscreenAny = TopBarWindow::AnyFullscreen((Display*)topbar.display);
         }
 
         // Pointer in window coordinates.
@@ -1740,6 +1777,79 @@ int main()
             glStage.RenderStage(mat, stageModel);
             stageWin.MakeCurrent();
             stageWin.SwapBuffers();
+        }
+
+        // The top bar: input, the clock tick, and its map/strut state —
+        // mapped unless a sheet covers the monitor or a window is fullscreen
+        // (then it retreats and the workarea grows back). Redraw only on
+        // demand: a minute tick, a hover or press change, an expose.
+        if (topbarOk)
+        {
+            std::vector<TopBarWindow::Event> tbEvents;
+            if (!topbar.Pump(&tbEvents))
+                running = false;
+            for (const TopBarWindow::Event& e : tbEvents)
+            {
+                if (e.expose)
+                {
+                    topbarDirty = true;
+                }
+                else if (e.enter || e.leave || e.motion)
+                {
+                    topbarModel.SetHover(e.leave ? -1
+                                                 : topbarModel.ItemAt(float(e.x), float(e.y)));
+                }
+                else if (e.press)
+                {
+                    topbarModel.SetPress(topbarModel.ItemAt(float(e.x), float(e.y)));
+                    topbarDirty = true;
+                }
+                else
+                {
+                    // A click is a press and a release on the same item.
+                    const int item = topbarModel.ItemAt(float(e.x), float(e.y));
+                    if (item >= 0 && item == topbarModel.Press())
+                    {
+                        if (item == TopBarModel::kAtrium)
+                            ToggleSettings();
+                        else if (item == TopBarModel::kClock)
+                            ToggleCC();
+                    }
+                    topbarModel.SetPress(-1);
+                    topbarDirty = true;
+                }
+            }
+            if (topbarModel.Hover() != topbarHoverPrev)
+            {
+                topbarHoverPrev = topbarModel.Hover();
+                topbarDirty = true;
+            }
+            if (topbarModel.TickClock())
+                topbarDirty = true;
+
+            const bool wantMap = !sheetVisible && !fullscreenAny;
+            if (wantMap != topbarUp)
+            {
+                if (wantMap)
+                {
+                    topbar.Map();
+                    printf("[topbar] shown (strut top=%d, x %d..%d)\n", 44, win.info.monX,
+                           win.info.monX + win.info.monW - 1);
+                }
+                else
+                {
+                    topbar.Unmap();
+                    printf("[topbar] retreated (%s)\n",
+                           fullscreenAny ? "fullscreen" : "sheet open");
+                }
+                topbarUp = wantMap;
+                topbarDirty = true;
+            }
+            if (topbarUp && topbarDirty)
+            {
+                topbar.Redraw(topbarModel);
+                topbarDirty = false;
+            }
         }
 
         struct timespec ts{0, 7000000};

@@ -42,6 +42,7 @@ add_executable(atrium-shell
     src/stage.cpp
     src/pins.cpp
     src/settings.cpp
+    src/topbar.cpp
 )
 
 # The helper owns its own X connection and publishes frames in shared memory.
